@@ -26,8 +26,6 @@ export type ItemKind =
   | 'text'
   | 'link';
 
-export type PackageKind = 'apk' | 'hap' | 'hsp' | 'app' | 'ipa' | 'other';
-
 export type AccessMode = 'readWrite' | 'readOnly';
 
 export type TransferDirection =
@@ -54,20 +52,9 @@ export type DevicePlatform =
   | 'web'
   | 'unknown';
 
-export type DevToolKind = 'adb' | 'hdc';
-
 export type ThemePreference = 'system' | 'dark' | 'light';
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error';
-
-export interface PackageMeta {
-  kind: PackageKind;
-  packageName: string | null;
-  appName: string | null;
-  versionName: string | null;
-  versionCode: string | null;
-  targetPlatform: DevicePlatform;
-}
 
 export interface FileMeta {
   fileName: string;
@@ -83,7 +70,6 @@ export interface FileMeta {
   width: number | null;
   height: number | null;
   durationSecs: number | null;
-  packageMeta: PackageMeta | null;
 }
 
 export interface RoomItem {
@@ -192,7 +178,6 @@ export interface AppSettings {
   preferredPort: number;
   preferredInterface: string | null;
   theme: ThemePreference;
-  devMode: boolean;
   autoOpenReceived: boolean;
   soundEnabled: boolean;
   globalHotkeyShelf: string;
@@ -219,38 +204,6 @@ export interface HistoryRecord {
   status: TransferStatus;
   error: string | null;
   createdAt: number;
-}
-
-export interface AdbHdcDevice {
-  id: string;
-  kind: DevToolKind;
-  name: string;
-  model: string | null;
-  osVersion: string | null;
-  state: string;
-  isEmulator: boolean;
-}
-
-export interface WatchedFolder {
-  id: string;
-  path: string;
-  label: string;
-  patterns: string[];
-  autoPush: boolean;
-  enabled: boolean;
-  lastTriggeredAt: number | null;
-  pushedCount: number;
-}
-
-export interface InstallResult {
-  ok: boolean;
-  deviceId: string;
-  kind: DevToolKind;
-  filePath: string;
-  durationMs: number;
-  stdout: string;
-  stderr: string;
-  error: string | null;
 }
 
 export interface ShelfState {
@@ -339,7 +292,6 @@ export interface SessionInfo {
   tokenEnabled: boolean;
   requirePin: boolean;
   pinVerified: boolean;
-  devMode: boolean;
   clientCount: number;
   itemCount: number;
   serverTime: number;
@@ -371,24 +323,6 @@ export interface HistoryQuery {
   q?: string;
 }
 
-export interface DevInstallRequest {
-  deviceId: string;
-  kind: DevToolKind;
-  filePath: string;
-  itemId: string | null;
-}
-
-export interface AddWatcherRequest {
-  path: string;
-  label: string;
-  patterns: string[];
-  autoPush: boolean;
-}
-
-export interface ToggleWatcherRequest {
-  enabled: boolean;
-}
-
 export interface SendToPeerRequest {
   peerId: string;
   itemIds: string[];
@@ -416,7 +350,6 @@ export interface AppStateSnapshot {
   transfers: TransferProgressEvent[];
   security: RoomSecurityConfig;
   settings: AppSettings;
-  watchers: WatchedFolder[];
   shelf: ShelfState;
   /** 桌面宿主机专属免 PIN 会话令牌（仅桌面 IPC 可见，绝不下发外部 WS/HTTP）。 */
   hostPinSession: string;
@@ -448,12 +381,6 @@ export const TAURI_COMMANDS = {
   SHOW_MAIN_WINDOW: 'show_main_window',
   LIST_PEERS: 'list_peers',
   SEND_TO_PEER: 'send_to_peer',
-  DEV_LIST_DEVICES: 'dev_list_devices',
-  DEV_INSTALL_PACKAGE: 'dev_install_package',
-  DEV_LIST_WATCHERS: 'dev_list_watchers',
-  DEV_ADD_WATCHER: 'dev_add_watcher',
-  DEV_REMOVE_WATCHER: 'dev_remove_watcher',
-  DEV_TOGGLE_WATCHER: 'dev_toggle_watcher',
   SEND_PULSE_WAVE: 'send_pulse_wave',
   EXPORT_ROOM_ZIP: 'export_room_zip',
 } as const;

@@ -1,4 +1,4 @@
-//! 持久化存储：SQLite WAL 传输历史、`settings.json`、`watchers.json` 与跨平台默认目录。
+//! 持久化存储：SQLite WAL 传输历史、`settings.json` 与跨平台默认目录。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,7 @@ use rusqlite::{params, Connection};
 
 use crate::types::{
     AppSettings, HistoryQuery, HistoryRecord, ItemKind, RoomSecurityConfig, TransferDirection,
-    TransferStatus, WatchedFolder,
+    TransferStatus,
 };
 use crate::QDropError;
 
@@ -55,7 +55,6 @@ pub struct AppStorage {
     files_dir: PathBuf,
     thumbs_dir: PathBuf,
     settings_path: PathBuf,
-    watchers_path: PathBuf,
     security_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
 }
@@ -103,7 +102,6 @@ impl AppStorage {
         .map_err(|e| QDropError::Internal(format!("初始化 SQLite 表结构失败: {}", e)))?;
 
         let settings_path = data_dir.join("settings.json");
-        let watchers_path = data_dir.join("watchers.json");
         let security_path = data_dir.join("security.json");
 
         Ok(Self {
@@ -111,7 +109,6 @@ impl AppStorage {
             files_dir,
             thumbs_dir,
             settings_path,
-            watchers_path,
             security_path,
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -166,19 +163,6 @@ impl AppStorage {
     /// 原子保存 `settings.json`。
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), QDropError> {
         atomic_write_json(&self.settings_path, settings)
-    }
-
-    /// 读取 `watchers.json`。
-    pub fn load_watchers(&self) -> Vec<WatchedFolder> {
-        match std::fs::read_to_string(&self.watchers_path) {
-            Ok(raw) => serde_json::from_str::<Vec<WatchedFolder>>(&raw).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// 原子保存 `watchers.json`。
-    pub fn save_watchers(&self, watchers: &[WatchedFolder]) -> Result<(), QDropError> {
-        atomic_write_json(&self.watchers_path, &watchers)
     }
 
     /// 读取 `security.json`，不存在或损坏时返回 `None`。

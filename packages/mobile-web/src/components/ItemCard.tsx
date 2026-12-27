@@ -171,13 +171,14 @@ export const ItemCard = memo(function ItemCard({
     </div>
   );
 
-  // ========== 1. DevDrop 安装包专属卡片 ==========
+  // ========== 1. 安装包卡片（按文件扩展名简洁呈现） ==========
   if (isPkg && item.fileMeta) {
     const pkgKind = getPackageKind(item);
-    const meta = item.fileMeta.packageMeta;
-    const badge = getPackageBadgeInfo(pkgKind, meta?.targetPlatform);
+    const badge = getPackageBadgeInfo(pkgKind);
     const sha = item.fileMeta.sha256;
     const downloadUrl = getDownloadUrl(item);
+    const displayTitle = item.title || item.fileMeta.fileName;
+    const showFileName = displayTitle !== item.fileMeta.fileName;
 
     return (
       <article data-item-id={item.id} className={`glass-card-lite qdrop-list-item animate-fade-up rounded-[20px] p-3.5 ${highlightClass}`}>
@@ -204,40 +205,26 @@ export const ItemCard = memo(function ItemCard({
               >
                 {badge.platformText} · {badge.label}
               </span>
-              {meta?.versionName && (
-                <span
-                  className="font-mono-num rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                  style={{ background: 'var(--bg-inset)', color: 'var(--text-secondary)' }}
-                >
-                  v{meta.versionName}
-                  {meta.versionCode ? ` (${meta.versionCode})` : ''}
-                </span>
-              )}
             </div>
 
             <h3 className="mt-1.5 truncate text-[14px] font-semibold">
-              {meta?.appName || item.title || item.fileMeta.fileName}
+              {displayTitle}
             </h3>
-
-            {meta?.packageName && (
-              <p
-                className="font-mono-num mt-0.5 truncate text-[11px]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                {meta.packageName}
-              </p>
-            )}
 
             <div
               className="font-mono-num mt-1 flex min-w-0 flex-nowrap items-center gap-1.5 text-[11px]"
               style={{ color: 'var(--text-tertiary)' }}
             >
-              <span className="min-w-0 truncate" title={item.fileMeta.fileName}>
-                {item.fileMeta.fileName}
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
-                <span className="opacity-40">·</span>
-                <span>{formatBytes(item.fileMeta.sizeBytes)}</span>
+              {showFileName && (
+                <>
+                  <span className="min-w-0 truncate" title={item.fileMeta.fileName}>
+                    {item.fileMeta.fileName}
+                  </span>
+                  <span className="opacity-40">·</span>
+                </>
+              )}
+              <span className="inline-flex shrink-0 items-center whitespace-nowrap">
+                {formatBytes(item.fileMeta.sizeBytes)}
               </span>
             </div>
           </div>

@@ -1,8 +1,6 @@
 import type {
   DevicePlatform,
   ItemKind,
-  PackageKind,
-  RoomItem,
   TransferDirection,
 } from '@qdrop/shared-types';
 
@@ -88,7 +86,7 @@ export function getDirectionLabel(direction: TransferDirection): string {
     case 'download':
       return '发出';
     case 'install':
-      return '推装';
+      return '安装';
     case 'peerSend':
       return '直发';
     case 'peerReceive':
@@ -100,18 +98,19 @@ export interface PackageBadgeMeta {
   label: string;
   color: string;
   bg: string;
-  toolKind: 'adb' | 'hdc' | null;
   platformName: string;
 }
 
-export function getPackageBadgeMeta(kind: PackageKind): PackageBadgeMeta {
-  switch (kind) {
+export function getPackageBadgeMeta(
+  ext: string | null | undefined,
+): PackageBadgeMeta {
+  const normalized = (ext ?? '').replace(/^\./, '').toLowerCase();
+  switch (normalized) {
     case 'apk':
       return {
         label: '.APK',
         color: 'var(--pkg-apk)',
         bg: 'rgba(16, 185, 129, 0.14)',
-        toolKind: 'adb',
         platformName: 'Android',
       };
     case 'hap':
@@ -119,7 +118,6 @@ export function getPackageBadgeMeta(kind: PackageKind): PackageBadgeMeta {
         label: '.HAP',
         color: 'var(--pkg-hap)',
         bg: 'rgba(10, 89, 247, 0.16)',
-        toolKind: 'hdc',
         platformName: 'HarmonyOS',
       };
     case 'hsp':
@@ -127,7 +125,6 @@ export function getPackageBadgeMeta(kind: PackageKind): PackageBadgeMeta {
         label: '.HSP',
         color: 'var(--pkg-hap)',
         bg: 'rgba(10, 89, 247, 0.16)',
-        toolKind: 'hdc',
         platformName: 'HarmonyOS',
       };
     case 'app':
@@ -135,7 +132,6 @@ export function getPackageBadgeMeta(kind: PackageKind): PackageBadgeMeta {
         label: '.APP',
         color: 'var(--pkg-hap)',
         bg: 'rgba(10, 89, 247, 0.14)',
-        toolKind: 'hdc',
         platformName: 'HarmonyOS',
       };
     case 'ipa':
@@ -143,15 +139,34 @@ export function getPackageBadgeMeta(kind: PackageKind): PackageBadgeMeta {
         label: '.IPA',
         color: 'var(--pkg-ipa)',
         bg: 'rgba(129, 140, 248, 0.16)',
-        toolKind: null,
         platformName: 'iOS',
+      };
+    case 'msi':
+      return {
+        label: '.MSI',
+        color: 'var(--text-brand)',
+        bg: 'var(--brand-gradient-soft)',
+        platformName: 'Windows',
+      };
+    case 'exe':
+      return {
+        label: '.EXE',
+        color: 'var(--text-brand)',
+        bg: 'var(--brand-gradient-soft)',
+        platformName: 'Windows',
+      };
+    case 'dmg':
+      return {
+        label: '.DMG',
+        color: 'var(--pkg-ipa)',
+        bg: 'rgba(129, 140, 248, 0.14)',
+        platformName: 'macOS',
       };
     default:
       return {
-        label: '.PKG',
+        label: normalized ? `.${normalized.toUpperCase()}` : '.PKG',
         color: 'var(--pkg-other)',
         bg: 'rgba(148, 163, 184, 0.14)',
-        toolKind: null,
         platformName: '安装包',
       };
   }
@@ -206,12 +221,6 @@ export function resolveMediaUrl(
   }
   const sep = path.includes('?') ? '&' : '?';
   return `${base}${path}${sep}${params.join('&')}`;
-}
-
-export function isInstallablePackage(item: RoomItem): boolean {
-  if (item.kind !== 'package' || !item.fileMeta) return false;
-  const kind = item.fileMeta.packageMeta?.kind;
-  return kind === 'apk' || kind === 'hap' || kind === 'hsp';
 }
 
 export function isCodeLikeText(text: string): boolean {

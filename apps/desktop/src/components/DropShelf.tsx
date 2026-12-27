@@ -394,9 +394,7 @@ function buildIslandFromItem(
   const isText = item.kind === 'text' || item.kind === 'link';
   let actionLabel: string;
   if (item.fromHost) {
-    if (item.senderClientId === 'watcher') {
-      actionLabel = '捕获构建产物';
-    } else if (state.clients.length === 0) {
+    if (state.clients.length === 0) {
       actionLabel = '已加入房间';
     } else {
       actionLabel = '已飞传至手机';

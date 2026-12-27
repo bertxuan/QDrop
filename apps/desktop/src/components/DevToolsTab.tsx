@@ -4,71 +4,40 @@ import {
   ArrowUpRight,
   ExternalLink,
   FolderOpen,
-  FolderPlus,
   History,
   Monitor,
   Moon,
-  RefreshCw,
   Search,
   Settings,
-  Smartphone,
   Sun,
-  Terminal,
   Trash2,
-  Wrench,
-  Zap,
 } from 'lucide-react';
 import type {
-  AdbHdcDevice,
-  AddWatcherRequest,
   AppSettings,
   HistoryRecord,
-  InstallResult,
-  RoomItem,
   ThemePreference,
-  WatchedFolder,
 } from '@qdrop/shared-types';
 import {
   formatBytes,
   formatClockTime,
-  formatRelativeTime,
   formatSpeed,
   getDirectionLabel,
-  getPackageBadgeMeta,
-  isInstallablePackage,
 } from '../utils/format';
 import { DraggableTabBar } from './DraggableTabBar';
 
 const HISTORY_BATCH_SIZE = 40;
 const HISTORY_SEARCH_DEBOUNCE_MS = 200;
 
-export type ToolsSubTab = 'devdrop' | 'history' | 'settings';
+export type ToolsSubTab = 'history' | 'settings';
 export type ShelfEdge = 'left' | 'right';
 
 interface DevToolsTabProps {
   subTab: ToolsSubTab;
   onSubTabChange: (sub: ToolsSubTab) => void;
-  items: RoomItem[];
-  devices: AdbHdcDevice[];
-  watchers: WatchedFolder[];
   history: HistoryRecord[];
   settings: AppSettings;
   shelfEdge: ShelfEdge;
   autoCopyClipboard: boolean;
-  preselectedInstallItemId: string | null;
-  installLog: string[];
-  installing: boolean;
-  onRefreshDevices: () => Promise<void>;
-  onInstallPackage: (
-    device: AdbHdcDevice,
-    filePath: string,
-    itemId?: string,
-  ) => Promise<InstallResult | null>;
-  onClearInstallLog: () => void;
-  onPickLocalPackage: () => Promise<string | null>;
-  onAddWatcher: (req: AddWatcherRequest) => Promise<void>;
-  onToggleWatcher: (id: string, enabled: boolean) => Promise<void>;
-  onRemoveWatcher: (id: string) => Promise<void>;
   onPickFolder: () => Promise<string | null>;
   initialHistoryQuery?: string;
   onQueryHistory: (query: string) => Promise<void>;
@@ -83,23 +52,10 @@ interface DevToolsTabProps {
 export function DevToolsTab({
   subTab,
   onSubTabChange,
-  items,
-  devices,
-  watchers,
   history,
   settings,
   shelfEdge,
   autoCopyClipboard,
-  preselectedInstallItemId,
-  installLog,
-  installing,
-  onRefreshDevices,
-  onInstallPackage,
-  onClearInstallLog,
-  onPickLocalPackage,
-  onAddWatcher,
-  onToggleWatcher,
-  onRemoveWatcher,
   onPickFolder,
   initialHistoryQuery = '',
   onQueryHistory,
@@ -110,18 +66,9 @@ export function DevToolsTab({
   onChangeShelfEdge,
   onChangeAutoCopyClipboard,
 }: DevToolsTabProps) {
-  const packageItems = useMemo(
-    () => items.filter((item) => isInstallablePackage(item) && item.fileMeta?.localPath),
-    [items],
-  );
-
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
-  const [selectedItemId, setSelectedItemId] = useState<string>('');
-  const [refreshingDevices, setRefreshingDevices] = useState(false);
   const [historyQuery, setHistoryQuery] = useState(initialHistoryQuery);
   const [visibleHistoryCount, setVisibleHistoryCount] = useState(HISTORY_BATCH_SIZE);
   const [confirmClearHist, setConfirmClearHist] = useState(false);
-  const [addingWatcher, setAddingWatcher] = useState(false);
   const [deviceNameDraft, setDeviceNameDraft] = useState(settings.deviceName);
   const historyDebounceRef = useRef<number | null>(null);
   const historyReqSeqRef = useRef(0);
@@ -190,72 +137,6 @@ export function DevToolsTab({
     setDeviceNameDraft(settings.deviceName);
   }, [settings.deviceName]);
 
-  useEffect(() => {
-    if (devices.length === 0) {
-      setSelectedDeviceId('');
-      return;
-    }
-    if (!devices.some((d) => d.id === selectedDeviceId)) {
-      setSelectedDeviceId(devices[0].id);
-    }
-  }, [devices, selectedDeviceId]);
-
-  useEffect(() => {
-    if (preselectedInstallItemId) {
-      setSelectedItemId(preselectedInstallItemId);
-      const target = packageItems.find((i) => i.id === preselectedInstallItemId);
-      const needKind =
-        target?.fileMeta?.packageMeta?.kind === 'apk' ? 'adb' : 'hdc';
-      const matchDev = devices.find((d) => d.kind === needKind);
-      if (matchDev) setSelectedDeviceId(matchDev.id);
-      return;
-    }
-    if (packageItems.length > 0 && !packageItems.some((i) => i.id === selectedItemId)) {
-      setSelectedItemId(packageItems[0].id);
-    }
-  }, [preselectedInstallItemId, packageItems, devices, selectedItemId]);
-
-  const handleRefreshDevices = async () => {
-    setRefreshingDevices(true);
-    try {
-      await onRefreshDevices();
-    } finally {
-      window.setTimeout(() => setRefreshingDevices(false), 360);
-    }
-  };
-
-  const handleInstallSelected = async () => {
-    const dev = devices.find((d) => d.id === selectedDeviceId);
-    const item = packageItems.find((i) => i.id === selectedItemId);
-    if (!dev || !item?.fileMeta?.localPath) return;
-    await onInstallPackage(dev, item.fileMeta.localPath, item.id);
-  };
-
-  const handleInstallLocalFile = async () => {
-    const dev = devices.find((d) => d.id === selectedDeviceId);
-    if (!dev) return;
-    const path = await onPickLocalPackage();
-    if (!path) return;
-    await onInstallPackage(dev, path);
-  };
-
-  const handleCreateWatcher = async () => {
-    setAddingWatcher(true);
-    try {
-      const folder = await onPickFolder();
-      if (!folder) return;
-      const folderName = folder.split(/[/\\]/).pop() || '构建目录';
-      await onAddWatcher({
-        path: folder,
-        label: folderName,
-        patterns: ['*.apk', '*.hap', '*.hsp'],
-        autoPush: true,
-      });
-    } finally {
-      setAddingWatcher(false);
-    }
-  };
-
   const handleHistorySearch = (value: string) => {
     setHistoryQuery(value);
     const seq = ++historyReqSeqRef.current;
@@ -279,15 +160,12 @@ export function DevToolsTab({
     await onClearHistory();
   };
 
-  const selectedDevice = devices.find((d) => d.id === selectedDeviceId) ?? null;
-
   return (
     <div className="flex min-h-0 flex-1 flex-col px-3.5 pb-3">
       {/* 二级清爽分段切换（支持拖动切换与阈值吸附） */}
       <div className="mb-2.5 shrink-0">
         <DraggableTabBar
           items={[
-            { key: 'devdrop' as ToolsSubTab, label: 'DevDrop', icon: <Wrench className="h-3 w-3" /> },
             { key: 'history' as ToolsSubTab, label: '历史记录', icon: <History className="h-3 w-3" /> },
             { key: 'settings' as ToolsSubTab, label: '偏好设置', icon: <Settings className="h-3 w-3" /> },
           ]}
@@ -299,321 +177,7 @@ export function DevToolsTab({
         />
       </div>
 
-      {/* 子区 1：DevDrop 工作台 */}
-      {subTab === 'devdrop' && (
-        <div className="qdrop-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-0.5">
-          {/* 真机设备探测卡片 */}
-          <section className="glass-card rounded-[20px] p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <Smartphone
-                  className="h-3.5 w-3.5"
-                  style={{ color: 'var(--text-brand)' }}
-                />
-                <span
-                  className="text-[12.5px] font-semibold"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  已连接真机
-                </span>
-                <span
-                  className="tabular-nums rounded-full px-1.5 py-[1px] text-[10px] font-medium"
-                  style={{
-                    background: 'var(--brand-gradient-soft)',
-                    color: 'var(--text-brand)',
-                  }}
-                >
-                  {devices.length}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleRefreshDevices()}
-                className="flex h-6.5 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition hover:bg-[var(--bg-inset)]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                <RefreshCw
-                  className={`h-3 w-3 ${refreshingDevices ? 'animate-spin' : ''}`}
-                />
-                <span>刷新</span>
-              </button>
-            </div>
-
-            {devices.length > 0 && (
-              <div className="space-y-1.5">
-                {devices.map((dev) => {
-                  const active = dev.id === selectedDeviceId;
-                  const isHdc = dev.kind === 'hdc';
-                  return (
-                    <button
-                      key={dev.id}
-                      type="button"
-                      onClick={() => setSelectedDeviceId(dev.id)}
-                      className="flex w-full items-center justify-between gap-2 rounded-2xl px-2.5 py-2 text-left transition-all duration-150"
-                      style={{
-                        background: active
-                          ? 'var(--brand-gradient-soft)'
-                          : 'var(--bg-inset)',
-                        border: active
-                          ? '1px solid var(--border-brand)'
-                          : '1px solid transparent',
-                      }}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className="truncate text-[12.5px] font-semibold"
-                            style={{ color: 'var(--text-primary)' }}
-                          >
-                            {dev.name}
-                          </span>
-                          <span
-                            className="rounded-full px-1.5 py-[1px] text-[9.5px] font-semibold uppercase"
-                            style={{
-                              background: isHdc
-                                ? 'rgba(13, 110, 255, 0.14)'
-                                : 'rgba(16, 185, 129, 0.14)',
-                              color: isHdc ? 'var(--pkg-hap)' : 'var(--pkg-apk)',
-                            }}
-                          >
-                            {dev.kind}
-                          </span>
-                          {dev.isEmulator && (
-                            <span
-                              className="rounded-full px-1.5 py-[1px] text-[9.5px]"
-                              style={{
-                                background: 'var(--bg-surface)',
-                                color: 'var(--text-tertiary)',
-                              }}
-                            >
-                              模拟器
-                            </span>
-                          )}
-                        </div>
-                        <p
-                          className="font-mono-tabular mt-0.5 truncate text-[10px]"
-                          style={{ color: 'var(--text-tertiary)' }}
-                        >
-                          {dev.osVersion || '未知系统'} · {dev.id}
-                        </p>
-                      </div>
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: 'var(--status-success)' }}
-                      />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* 选择房间安装包一键推装 */}
-            <div className={devices.length === 0 ? 'mt-3 space-y-2' : 'mt-2.5 space-y-2'}>
-              {packageItems.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {packageItems.map((pkgItem) => {
-                    const meta = getPackageBadgeMeta(
-                      pkgItem.fileMeta?.packageMeta?.kind ?? 'other',
-                    );
-                    const active = selectedItemId === pkgItem.id;
-                    return (
-                      <button
-                        key={pkgItem.id}
-                        type="button"
-                        onClick={() => setSelectedItemId(pkgItem.id)}
-                        className="flex max-w-full items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium transition-all duration-150"
-                        style={{
-                          background: active ? meta.bg : 'var(--bg-inset)',
-                          color: active ? meta.color : 'var(--text-secondary)',
-                          border: active
-                            ? `1px solid ${meta.color}`
-                            : '1px solid transparent',
-                        }}
-                        title={pkgItem.fileMeta?.fileName ?? pkgItem.title}
-                      >
-                        <span
-                          className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-bold"
-                          style={{
-                            background: 'var(--bg-surface-solid)',
-                            color: meta.color,
-                          }}
-                        >
-                          {meta.label}
-                        </span>
-                        <span className="whitespace-nowrap">
-                          {truncateMiddle(
-                            pkgItem.fileMeta?.fileName ?? pkgItem.title,
-                            24,
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={!selectedDevice || packageItems.length === 0 || installing}
-                  onClick={() => void handleInstallSelected()}
-                  className="flex h-8 flex-1 items-center justify-center gap-1.5 rounded-full text-[12px] font-semibold text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
-                  style={{
-                    background: 'var(--brand-gradient)',
-                    boxShadow:
-                      selectedDevice && packageItems.length > 0
-                        ? 'var(--shadow-brand)'
-                        : 'none',
-                  }}
-                >
-                  <Zap className="h-3.5 w-3.5" />
-                  <span>{installing ? '正在推装…' : '一键推装选中包'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!selectedDevice || installing}
-                  onClick={() => void handleInstallLocalFile()}
-                  className="flex h-8 shrink-0 items-center gap-1 rounded-full px-3 text-[11.5px] font-medium transition hover:bg-[var(--bg-inset)] disabled:opacity-40"
-                  style={{
-                    color: 'var(--text-secondary)',
-                    border: '1px solid var(--border-default)',
-                  }}
-                >
-                  <FolderOpen className="h-3 w-3" />
-                  <span>本地包</span>
-                </button>
-              </div>
-            </div>
-          </section>
-
-          {/* 等宽暗色终端安装日志回显框 */}
-          <section className="overflow-hidden rounded-[18px] border" style={{ background: 'var(--bg-terminal)', borderColor: 'var(--border-subtle)' }}>
-            <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
-                <Terminal className="h-3 w-3 text-[#00E5D4]" />
-                <span>推装日志终端</span>
-              </div>
-              {installLog.length > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearInstallLog}
-                  className="text-[10.5px] text-slate-400 transition hover:text-white"
-                >
-                  清屏
-                </button>
-              )}
-            </div>
-            <pre className="qdrop-scroll font-mono-tabular max-h-28 min-h-[58px] overflow-y-auto px-3 py-2 text-[10.5px] leading-relaxed text-emerald-300/90 whitespace-pre-wrap break-all">
-              {installLog.length > 0
-                ? installLog.join('\n')
-                : '# 就绪：选择设备与 .apk / .hap / .hsp 后点击一键推装'}
-            </pre>
-          </section>
-
-          {/* Build Watcher 监听目录卡片 */}
-          <section className="glass-card rounded-[20px] p-3">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span
-                className="text-[12.5px] font-semibold"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                Build Watcher 构建监听
-              </span>
-              <button
-                type="button"
-                disabled={addingWatcher}
-                onClick={() => void handleCreateWatcher()}
-                className="flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition active:scale-95"
-                style={{
-                  background: 'var(--brand-gradient-soft)',
-                  color: 'var(--text-brand)',
-                }}
-              >
-                <FolderPlus className="h-3 w-3" />
-                <span>添加目录</span>
-              </button>
-            </div>
-
-            {watchers.length === 0 ? (
-              <p
-                className="rounded-xl py-3 text-center text-[11.5px]"
-                style={{
-                  background: 'var(--bg-inset)',
-                  color: 'var(--text-tertiary)',
-                }}
-              >
-                暂无监听目录，添加后自动捕获新构建的 .apk / .hap
-              </p>
-            ) : (
-              <div className="space-y-1.5">
-                {watchers.map((w) => (
-                  <div
-                    key={w.id}
-                    className="flex items-start justify-between gap-2 rounded-2xl p-2.5"
-                    style={{ background: 'var(--bg-inset)' }}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="truncate text-[12px] font-semibold"
-                          style={{ color: 'var(--text-primary)' }}
-                        >
-                          {w.label}
-                        </span>
-                        <span
-                          className="tabular-nums rounded-full px-1.5 py-[1px] text-[9.5px]"
-                          style={{
-                            background: 'var(--bg-surface)',
-                            color: 'var(--text-tertiary)',
-                          }}
-                        >
-                          已推 {w.pushedCount}
-                        </span>
-                      </div>
-                      <p
-                        className="font-mono-tabular mt-0.5 truncate text-[10px]"
-                        style={{ color: 'var(--text-tertiary)' }}
-                        title={w.path}
-                      >
-                        {w.path}
-                      </p>
-                      <div
-                        className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        <span>{w.patterns.join(' · ')}</span>
-                        {w.lastTriggeredAt && (
-                          <span style={{ color: 'var(--text-tertiary)' }}>
-                            · {formatRelativeTime(w.lastTriggeredAt)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <ToggleSwitch
-                        checked={w.enabled}
-                        onChange={() => void onToggleWatcher(w.id, !w.enabled)}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void onRemoveWatcher(w.id)}
-                        className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)]"
-                        style={{ color: 'var(--text-tertiary)' }}
-                        title="移除监听"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-
-      {/* 子区 2：历史记录 */}
+      {/* 子区 1：历史记录 */}
       {subTab === 'history' && (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="mb-2.5 flex shrink-0 items-center gap-1.5">
@@ -680,23 +244,15 @@ export function DevToolsTab({
                       <div
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
                         style={{
-                          background:
-                            rec.direction === 'install'
-                              ? 'var(--brand-gradient-soft)'
-                              : isIncoming
-                                ? 'var(--status-success-bg)'
-                                : 'var(--status-info-bg)',
-                          color:
-                            rec.direction === 'install'
-                              ? 'var(--text-brand)'
-                              : isIncoming
-                                ? 'var(--status-success)'
-                                : 'var(--status-info)',
+                          background: isIncoming
+                            ? 'var(--status-success-bg)'
+                            : 'var(--status-info-bg)',
+                          color: isIncoming
+                            ? 'var(--status-success)'
+                            : 'var(--status-info)',
                         }}
                       >
-                        {rec.direction === 'install' ? (
-                          <Zap className="h-3.5 w-3.5" />
-                        ) : isIncoming ? (
+                        {isIncoming ? (
                           <ArrowDownLeft className="h-3.5 w-3.5" />
                         ) : (
                           <ArrowUpRight className="h-3.5 w-3.5" />
@@ -787,7 +343,7 @@ export function DevToolsTab({
         </div>
       )}
 
-      {/* 子区 3：偏好设置 */}
+      {/* 子区 2：偏好设置 */}
       {subTab === 'settings' && (
         <div className="qdrop-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-0.5">
           {/* 基本与保存目录 */}
@@ -878,17 +434,6 @@ export function DevToolsTab({
                 void onUpdateSettings({
                   ...settings,
                   autoOpenReceived: !settings.autoOpenReceived,
-                })
-              }
-            />
-            <SettingRow
-              title="DevMode 开发者模式"
-              desc="启用 adb / hdc 真机推装与构建产物监听"
-              checked={settings.devMode}
-              onToggle={() =>
-                void onUpdateSettings({
-                  ...settings,
-                  devMode: !settings.devMode,
                 })
               }
             />
@@ -1016,13 +561,6 @@ export function DevToolsTab({
       )}
     </div>
   );
-}
-
-function truncateMiddle(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  const keepTail = Math.max(8, Math.floor(maxLen * 0.42));
-  const keepHead = Math.max(8, maxLen - keepTail - 1);
-  return `${text.slice(0, keepHead)}…${text.slice(text.length - keepTail)}`;
 }
 
 function SettingRow({

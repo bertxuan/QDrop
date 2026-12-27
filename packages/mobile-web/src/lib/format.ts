@@ -1,5 +1,16 @@
-import type { DevicePlatform, PackageKind, RoomItem } from '@qdrop/shared-types';
+import type { RoomItem } from '@qdrop/shared-types';
 import type { InAppBrowserInfo } from '../types';
+
+export type LocalPackageKind =
+  | 'apk'
+  | 'hap'
+  | 'hsp'
+  | 'app'
+  | 'ipa'
+  | 'msi'
+  | 'exe'
+  | 'dmg'
+  | 'other';
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -190,10 +201,7 @@ export function isLikelyCode(text: string, mimeType: string | null): boolean {
   return codeSignals.some((re) => re.test(trimmed));
 }
 
-export function getPackageKind(item: RoomItem): PackageKind {
-  if (item.fileMeta?.packageMeta?.kind) {
-    return item.fileMeta.packageMeta.kind;
-  }
+export function getPackageKind(item: RoomItem): LocalPackageKind {
   const ext = (item.fileMeta?.extension || item.fileMeta?.fileName.split('.').pop() || '')
     .toLowerCase()
     .replace(/^\./, '');
@@ -202,32 +210,34 @@ export function getPackageKind(item: RoomItem): PackageKind {
   if (ext === 'hsp') return 'hsp';
   if (ext === 'app') return 'app';
   if (ext === 'ipa') return 'ipa';
+  if (ext === 'msi') return 'msi';
+  if (ext === 'exe') return 'exe';
+  if (ext === 'dmg') return 'dmg';
   return 'other';
 }
 
 export function getPackageBadgeInfo(
-  kind: PackageKind,
-  platform?: DevicePlatform,
+  kind: LocalPackageKind,
 ): { label: string; platformText: string; colorVar: string; bgSoft: string; hint: string } {
-  if (kind === 'apk' || platform === 'android') {
+  if (kind === 'apk') {
     return {
-      label: kind === 'other' ? 'PKG' : `.${kind.toUpperCase()}`,
+      label: '.APK',
       platformText: 'Android',
       colorVar: 'var(--pkg-apk)',
       bgSoft: 'rgba(16, 185, 129, 0.14)',
       hint: 'Android 安装包：下载完成后在系统文件管理器点击安装（如提示风险请选择“允许未知来源”）。',
     };
   }
-  if (kind === 'hap' || kind === 'hsp' || kind === 'app' || platform === 'harmonyOs') {
+  if (kind === 'hap' || kind === 'hsp' || kind === 'app') {
     return {
       label: `.${kind.toUpperCase()}`,
       platformText: 'HarmonyOS',
       colorVar: 'var(--pkg-hap)',
       bgSoft: 'rgba(10, 89, 247, 0.15)',
-      hint: 'HarmonyOS 安装包：推荐通过电脑端 DevDrop（hdc install）一键推装至真机或模拟器。',
+      hint: 'HarmonyOS 安装包：下载到本地后可通过系统安装工具或开发工具安装。',
     };
   }
-  if (kind === 'ipa' || platform === 'ios') {
+  if (kind === 'ipa') {
     return {
       label: '.IPA',
       platformText: 'iOS',
@@ -236,12 +246,30 @@ export function getPackageBadgeInfo(
       hint: 'iOS 安装包：需通过 TestFlight、企业签名或 Xcode / 签名工具安装。',
     };
   }
+  if (kind === 'msi' || kind === 'exe') {
+    return {
+      label: `.${kind.toUpperCase()}`,
+      platformText: 'Windows',
+      colorVar: 'var(--pkg-other)',
+      bgSoft: 'rgba(14, 165, 233, 0.14)',
+      hint: 'Windows 安装包：下载完成后在电脑端双击运行安装。',
+    };
+  }
+  if (kind === 'dmg') {
+    return {
+      label: '.DMG',
+      platformText: 'macOS',
+      colorVar: 'var(--pkg-other)',
+      bgSoft: 'rgba(148, 163, 184, 0.16)',
+      hint: 'macOS 安装镜像：下载完成后在 Mac 上双击挂载并拖入“应用程序”安装。',
+    };
+  }
   return {
     label: 'PKG',
     platformText: '安装包',
     colorVar: 'var(--pkg-other)',
     bgSoft: 'rgba(148, 163, 184, 0.16)',
-    hint: '点击强制下载到本地保存，使用对应平台的安装工具打开。',
+    hint: '点击下载到本地保存，使用对应平台的安装工具打开。',
   };
 }
 
@@ -251,7 +279,16 @@ export function isPackageItem(item: RoomItem): boolean {
   const ext = (item.fileMeta.extension || item.fileMeta.fileName.split('.').pop() || '')
     .toLowerCase()
     .replace(/^\./, '');
-  return ext === 'apk' || ext === 'hap' || ext === 'hsp' || ext === 'ipa' || ext === 'app';
+  return (
+    ext === 'apk' ||
+    ext === 'hap' ||
+    ext === 'hsp' ||
+    ext === 'ipa' ||
+    ext === 'app' ||
+    ext === 'msi' ||
+    ext === 'exe' ||
+    ext === 'dmg'
+  );
 }
 
 export function isDownloadableFileItem(item: RoomItem): boolean {

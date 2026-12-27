@@ -6,7 +6,7 @@
 
 **基于 Rust + Tauri v2 的极致轻盈局域网跨设备快传与实时协作桌面工具**
 
-扫码即连 · 零安装 H5 房间 · 悬浮舱灵感暂存 · 真机推装 · 零 OpenSSL 纯 Rust 内核
+扫码即连 · 零安装 H5 房间 · 悬浮舱灵感暂存 · 流式打包 ZIP · 零 OpenSSL 纯 Rust 内核
 
 <p>
   <img src="https://img.shields.io/badge/Rust-1.80%2B-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
@@ -20,10 +20,10 @@
 
 ---
 
-QDrop 面向日常跨端传图、剪贴板接力与移动开发者高频真机调试场景而设计。电脑端仅需一个轻盈桌面应用（或单文件 CLI），手机与平板无需安装任何 App，打开系统相机扫码即可进入统一的局域网实时房间，完成文件、原图、文本与协同笔记的双向流转。
+QDrop 面向日常跨端传图、文件互传与剪贴板接力场景而设计。电脑端仅需一个轻盈桌面应用（或单文件 CLI），手机与平板无需安装任何 App，打开系统相机扫码即可进入统一的局域网实时房间，完成文件、原图、文本与协同笔记的双向流转。
 
 > [!NOTE]
-> 当前版本为 **v1.0.0**。底层核心协议与服务引擎 `qdrop-core` 坚持 **纯 Rust、零 OpenSSL / `native-tls`** 架构，为后续扩展多端与移动端动态库（如 HarmonyOS `.so`）保留干净边界。
+> 当前版本为 **v1.0.1**。底层核心协议与服务引擎 `qdrop-core` 坚持 **纯 Rust、零 OpenSSL / `native-tls`** 架构，为后续扩展多端与移动端动态库（如 HarmonyOS `.so`）保留干净边界。
 
 ### 平台支持与分支规范
 
@@ -65,7 +65,6 @@ QDrop 提供 **「晨光琉璃」浅色** 与 **「深海薄雾」暗色** 双�
 - **活体星轨雷达与跨端光波**：基于 `mdns-sd` 自动发现局域网内其他 QDrop 节点与在线 H5 客户端，支持拖拽投送、跨端脉冲光波（Pulse Wave）与彗星轨迹反馈。
 - **手机原生手势看图器与「存全部原图」**：支持双指捏合缩放、双击锚点缩放、放大拖动、左右滑页切图、下滑缩小退出与邻图预加载，并在房间流提供一键 **「存全部原图」** 与旋转/原图保存能力。
 - **纯 Rust 流式打包 ZIP**：桌面端 **「打包 ZIP」** 与 HTTP `GET /api/bundle.zip` 均采用 `streaming_zip.rs` 实现的异步流式 ZIP32/ZIP64（Store 模式 + Data Descriptor + UTF-8 文件名），复用 256 KB 缓冲边读边算 CRC-32，不产生整包临时文件、不把大文件读入内存。
-- **DevDrop 真机推装与构建监听**：自动解析 `.apk` / `.hap` / `.hsp` / `.app` / `.ipa` 安装包元数据，探测本机连接的 Android（`adb`）与 HarmonyOS（`hdc`）真机并一键推装；支持监听构建产物目录，新包生成后自动推送到房间。
 - **细粒度安全锁**：
   - 默认生成 **96-bit（12 字节）CSPRNG 动态访问令牌**（`?t=...` / `Authorization: Bearer` / `HttpOnly` Cookie），支持可选固定令牌（`persistToken`）；
   - 可选 **4–6 位 PIN 码** 保护，连续失败 5 次自动锁定 60 秒防爆破，未验证前 `/api/session` 仅返回脱敏状态；
@@ -80,7 +79,7 @@ QDrop 提供 **「晨光琉璃」浅色** 与 **「深海薄雾」暗色** 双�
 ```text
 QDrop-Next/
 ├── crates/
-│   ├── qdrop-core/          # 纯 Rust 核心引擎（零 OpenSSL）：HTTP/WS、mDNS、流式 ZIP、DevDrop、SQLite 与内嵌 H5 资源
+│   ├── qdrop-core/          # 纯 Rust 核心引擎（零 OpenSSL）：HTTP/WS、mDNS、流式 ZIP、SQLite 与内嵌 H5 资源
 │   │   └── web-dist/        # mobile-web 构建产物（gitignore，编译时由 rust-embed 内嵌）
 │   └── qdrop-cli/           # 命令行工具 `qdrop`（send / clip / serve + 终端二维码）
 ├── apps/
@@ -106,7 +105,6 @@ QDrop-Next/
 - **Node.js**：`20+`
 - **pnpm**：推荐与 `package.json` 一致（`pnpm@12.15.0` 或兼容版本）
 - **WebView2 Runtime**：Windows 11 默认自带，Windows 10 需确保已安装
-- **可选（DevDrop）**：Android `adb`、HarmonyOS `hdc`（仅真机推装时需要）
 
 ### 常用命令
 
@@ -157,7 +155,7 @@ pnpm install
 
 - **纯局域网直连**：文件、图片、文本与协同文档仅在你选择的本地局域网接口上传输，不经过任何第三方云端中转服务器。
 - **动态令牌默认开启**：房间默认生成 96-bit CSPRNG 随机令牌，也可按需开启 4–6 位 PIN 码（5 次失败锁定 60 秒）与只读访问模式。
-- **最小化本地落盘**：流式打包 ZIP 不产生整包临时文件；本地配置、数据库与接收文件默认隔离保存在用户本地目录，且 `.gitignore` 已默认排除 `*.db`、`security.json`、`settings.json`、`watchers.json`、`*.pem`、`*.key`、`.env*` 等敏感与运行时文件。
+- **最小化本地落盘**：流式打包 ZIP 不产生整包临时文件；本地配置、数据库与接收文件默认隔离保存在用户本地目录，且 `.gitignore` 已默认排除 `*.db`、`security.json`、`settings.json`、`*.pem`、`*.key`、`.env*` 等敏感与运行时文件。
 - **开源演示截图声明**：本仓库 `docs/images/*.png` 均通过 mock 演示数据与隔离临时房间中的程序生成渐变测试图拍摄，不包含任何真实个人文件、私密路径或密钥。
 
 ---

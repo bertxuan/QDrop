@@ -1,13 +1,12 @@
-//! 全部 28 个 Tauri v2 IPC Commands（严格对齐 `docs/PROTOCOL.md` §4.1 与 `packages/shared-types/src/index.ts`）。
+//! Tauri v2 IPC Commands（严格对齐 `docs/PROTOCOL.md` §4.1 与 `packages/shared-types/src/index.ts`）。
 
 use std::path::PathBuf;
 use std::process::Command;
 
 use qdrop_core::types::{
-    AddTextRequest, AddWatcherRequest, AdbHdcDevice, AppSettings, AppStateSnapshot,
-    CollabSyncResult, CollabUpdateRequest, DevInstallRequest, DevToolKind, ExportZipResult,
-    HistoryQuery, HistoryRecord, InstallResult, PeerDevice, PulseWavePayload, RoomItem,
-    RoomSecurityConfig, TransferProgressEvent, WatchedFolder,
+    AddTextRequest, AppSettings, AppStateSnapshot, CollabSyncResult, CollabUpdateRequest,
+    ExportZipResult, HistoryQuery, HistoryRecord, PeerDevice, PulseWavePayload, RoomItem,
+    RoomSecurityConfig, TransferProgressEvent,
 };
 use qdrop_core::QDropEngine;
 use tauri::{AppHandle, State};
@@ -573,67 +572,7 @@ pub async fn send_to_peer(
         .map_err(|e| e.to_string())
 }
 
-// 22. dev_list_devices
-#[tauri::command]
-pub async fn dev_list_devices(engine: State<'_, QDropEngine>) -> Result<Vec<AdbHdcDevice>, String> {
-    Ok(engine.dev_list_devices().await)
-}
-
-// 23. dev_install_package
-#[tauri::command]
-pub async fn dev_install_package(
-    engine: State<'_, QDropEngine>,
-    device_id: String,
-    kind: DevToolKind,
-    file_path: String,
-    item_id: Option<String>,
-) -> Result<InstallResult, String> {
-    let req = DevInstallRequest {
-        device_id,
-        kind,
-        file_path,
-        item_id,
-    };
-    Ok(engine.dev_install_package(req).await)
-}
-
-// 24. dev_list_watchers
-#[tauri::command]
-pub fn dev_list_watchers(engine: State<'_, QDropEngine>) -> Result<Vec<WatchedFolder>, String> {
-    Ok(engine.dev_list_watchers())
-}
-
-// 25. dev_add_watcher
-#[tauri::command]
-pub fn dev_add_watcher(
-    engine: State<'_, QDropEngine>,
-    req: AddWatcherRequest,
-) -> Result<WatchedFolder, String> {
-    engine.dev_add_watcher(req).map_err(|e| e.to_string())
-}
-
-// 26. dev_remove_watcher
-#[tauri::command]
-pub fn dev_remove_watcher(engine: State<'_, QDropEngine>, id: String) -> Result<(), String> {
-    engine
-        .dev_remove_watcher(&id)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-// 27. dev_toggle_watcher
-#[tauri::command]
-pub fn dev_toggle_watcher(
-    engine: State<'_, QDropEngine>,
-    id: String,
-    enabled: bool,
-) -> Result<WatchedFolder, String> {
-    engine
-        .dev_toggle_watcher(&id, enabled)
-        .map_err(|e| e.to_string())
-}
-
-// 28. send_pulse_wave（向指定或全部在线手机发送「星轨光波」提醒）
+// 22. send_pulse_wave（向指定或全部在线手机发送「星轨光波」提醒）
 #[tauri::command]
 pub fn send_pulse_wave(
     client_id: Option<String>,
@@ -645,7 +584,7 @@ pub fn send_pulse_wave(
         .map_err(|e| e.to_string())
 }
 
-// 29. export_room_zip（将当前房间文件原生流式打包为 ZIP 保存至接收目录）
+// 23. export_room_zip（将当前房间文件原生流式打包为 ZIP 保存至接收目录）
 #[tauri::command]
 pub async fn export_room_zip(
     engine: State<'_, QDropEngine>,

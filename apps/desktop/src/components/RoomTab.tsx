@@ -24,7 +24,6 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
-  Zap,
 } from 'lucide-react';
 import type {
   ItemKind,
@@ -41,7 +40,6 @@ import {
   getFriendlyDeviceName,
   getPackageBadgeMeta,
   isCodeLikeText,
-  isInstallablePackage,
   isUrlText,
   resolveMediaUrl,
 } from '../utils/format';
@@ -56,7 +54,6 @@ interface RoomTabProps {
   token: string;
   tokenEnabled: boolean;
   hostPinSession?: string;
-  devMode: boolean;
   recentRemoteIds?: ReadonlySet<string>;
   exportingZip?: boolean;
   onSendText: (text: string) => Promise<void>;
@@ -71,7 +68,6 @@ interface RoomTabProps {
   onClearRoom: () => Promise<void>;
   onExportZip: () => Promise<void>;
   onPreviewImage: (url: string, title: string) => void;
-  onQuickInstall: (item: RoomItem) => void;
 }
 
 const FILTER_OPTIONS: { key: FilterKey; label: string }[] = [
@@ -142,7 +138,6 @@ export function RoomTab({
   token,
   tokenEnabled,
   hostPinSession,
-  devMode,
   recentRemoteIds,
   exportingZip = false,
   onSendText,
@@ -157,7 +152,6 @@ export function RoomTab({
   onClearRoom,
   onExportZip,
   onPreviewImage,
-  onQuickInstall,
 }: RoomTabProps) {
   const [filter, setFilter] = useState<FilterKey>('all');
   const [visibleCount, setVisibleCount] = useState(BATCH_SIZE);
@@ -406,7 +400,6 @@ export function RoomTab({
                 token={token}
                 tokenEnabled={tokenEnabled}
                 hostPinSession={hostPinSession}
-                devMode={devMode}
                 isRecentRemote={Boolean(recentRemoteIds?.has(item.id))}
                 isCopied={copiedId === item.id}
                 imgFailed={failedImageIds.has(item.id)}
@@ -417,7 +410,6 @@ export function RoomTab({
                 onRevealFile={onRevealFile}
                 onRemoveItem={onRemoveItem}
                 onPreviewImage={onPreviewImage}
-                onQuickInstall={onQuickInstall}
               />
             ))}
 
@@ -751,7 +743,6 @@ interface RoomItemCardProps {
   token: string;
   tokenEnabled: boolean;
   hostPinSession?: string;
-  devMode: boolean;
   isRecentRemote: boolean;
   isCopied: boolean;
   imgFailed: boolean;
@@ -762,7 +753,6 @@ interface RoomItemCardProps {
   onRevealFile: (path: string) => Promise<void>;
   onRemoveItem: (id: string) => Promise<void>;
   onPreviewImage: (url: string, title: string) => void;
-  onQuickInstall: (item: RoomItem) => void;
 }
 
 const RoomItemCard = memo(function RoomItemCard({
@@ -771,7 +761,6 @@ const RoomItemCard = memo(function RoomItemCard({
   token,
   tokenEnabled,
   hostPinSession,
-  devMode,
   isRecentRemote,
   isCopied,
   imgFailed,
@@ -782,7 +771,6 @@ const RoomItemCard = memo(function RoomItemCard({
   onRevealFile,
   onRemoveItem,
   onPreviewImage,
-  onQuickInstall,
 }: RoomItemCardProps) {
   const enterAnimClass = isRecentRemote
     ? 'animate-fly-in-bottom'
@@ -800,95 +788,64 @@ const RoomItemCard = memo(function RoomItemCard({
   const isCode =
     item.kind === 'text' && !isLinkCard && isCodeLikeText(textContent);
 
-  /* 1. DevDrop 安装包平台卡片 */
+  /* 1. 安装包文件卡片 */
   if (item.kind === 'package' && item.fileMeta) {
-    const pkg = item.fileMeta.packageMeta;
-    const badge = getPackageBadgeMeta(pkg?.kind ?? 'other');
-    const canInstall = isInstallablePackage(item);
+    const badge = getPackageBadgeMeta(item.fileMeta.extension);
 
     return (
       <article
-        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} group rounded-[18px] p-3`}
+        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} flex items-center gap-2.5 rounded-[18px] p-3`}
       >
-        <div className="flex items-start gap-2.5">
-          <div
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl"
-            style={{ background: badge.bg, color: badge.color }}
-          >
-            <Package className="h-5 w-5" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span
-                className="truncate text-[13px] font-semibold"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {pkg?.appName || item.fileMeta.fileName}
-              </span>
-              <span
-                className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
-                style={{ background: badge.bg, color: badge.color }}
-              >
-                {badge.label}
-              </span>
-            </div>
-            <p
-              className="mt-0.5 truncate text-[11.5px]"
-              style={{ color: 'var(--text-secondary)' }}
+        <div
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl"
+          style={{ background: badge.bg, color: badge.color }}
+        >
+          <Package className="h-5 w-5" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span
+              className="truncate text-[13px] font-medium"
+              style={{ color: 'var(--text-primary)' }}
             >
               {item.fileMeta.fileName}
-            </p>
-            <div
-              className="font-mono-tabular mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px]"
-              style={{ color: 'var(--text-tertiary)' }}
+            </span>
+            <span
+              className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
+              style={{ background: badge.bg, color: badge.color }}
             >
-              <span>{formatBytes(item.fileMeta.sizeBytes)}</span>
-              {pkg?.versionName && <span>v{pkg.versionName}</span>}
-              <span>· {friendlySender}</span>
-              <span>· {formatRelativeTime(item.createdAt)}</span>
-            </div>
+              {badge.label}
+            </span>
           </div>
+          <p
+            className="font-mono-tabular mt-0.5 truncate text-[10.5px]"
+            style={{ color: 'var(--text-tertiary)' }}
+          >
+            {formatBytes(item.fileMeta.sizeBytes)} · {friendlySender} ·{' '}
+            {formatRelativeTime(item.createdAt)}
+          </p>
         </div>
-
-        {/* 底部操作条：一键推装突出 */}
-        <div className="mt-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
-            {localPath && (
-              <>
-                <IconAction
-                  icon={<ExternalLink className="h-3.5 w-3.5" />}
-                  title="用系统默认程序打开"
-                  onClick={() => void onOpenFile(localPath)}
-                />
-                <IconAction
-                  icon={<FolderOpen className="h-3.5 w-3.5" />}
-                  title="在资源管理器中定位"
-                  onClick={() => void onRevealFile(localPath)}
-                />
-              </>
-            )}
-            <IconAction
-              icon={<Trash2 className="h-3.5 w-3.5" />}
-              title="移除条目"
-              danger
-              onClick={() => void onRemoveItem(item.id)}
-            />
-          </div>
-
-          {canInstall && (
-            <button
-              type="button"
-              onClick={() => onQuickInstall(item)}
-              className="flex h-7 items-center gap-1 rounded-full px-3 text-[11.5px] font-semibold text-white transition-all duration-150 hover:opacity-95 active:scale-95"
-              style={{
-                background: 'var(--brand-gradient)',
-                boxShadow: 'var(--shadow-brand)',
-              }}
-            >
-              <Zap className="h-3 w-3" />
-              <span>{devMode ? '一键推装' : '连接真机安装'}</span>
-            </button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {localPath && (
+            <>
+              <IconAction
+                icon={<ExternalLink className="h-3.5 w-3.5" />}
+                title="用系统默认程序打开"
+                onClick={() => void onOpenFile(localPath)}
+              />
+              <IconAction
+                icon={<FolderOpen className="h-3.5 w-3.5" />}
+                title="在资源管理器中定位"
+                onClick={() => void onRevealFile(localPath)}
+              />
+            </>
           )}
+          <IconAction
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+            title="移除条目"
+            danger
+            onClick={() => void onRemoveItem(item.id)}
+          />
         </div>
       </article>
     );

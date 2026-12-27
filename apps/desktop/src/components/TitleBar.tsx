@@ -5,18 +5,15 @@ import {
   Pin,
   PinOff,
   Sun,
-  Wrench,
   X,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 
 interface TitleBarProps {
-  devMode: boolean;
   shelfVisible: boolean;
   effectiveTheme: 'light' | 'dark';
   pinned: boolean;
   serverRunning: boolean;
-  onToggleDevMode: () => void;
   onToggleShelf: () => void;
   onToggleTheme: () => void;
   onTogglePin: () => void;
@@ -25,12 +22,10 @@ interface TitleBarProps {
 }
 
 export function TitleBar({
-  devMode,
   shelfVisible,
   effectiveTheme,
   pinned,
   serverRunning,
-  onToggleDevMode,
   onToggleShelf,
   onToggleTheme,
   onTogglePin,
@@ -69,23 +64,6 @@ export function TitleBar({
 
       {/* 右侧轻盈图标控制栏 */}
       <div className="flex items-center gap-1">
-        <button
-          type="button"
-          onClick={onToggleDevMode}
-          className="flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-all duration-150 active:scale-95"
-          style={{
-            background: devMode ? 'var(--brand-gradient-soft)' : 'transparent',
-            color: devMode ? 'var(--text-brand)' : 'var(--text-tertiary)',
-            border: devMode
-              ? '1px solid var(--border-brand)'
-              : '1px solid transparent',
-          }}
-          title={devMode ? 'DevDrop 已开启（点击关闭）' : '点击开启 DevDrop 开发者推装模式'}
-        >
-          <Wrench className="h-3 w-3" />
-          <span>Dev</span>
-        </button>
-
         <button
           type="button"
           onClick={onToggleShelf}

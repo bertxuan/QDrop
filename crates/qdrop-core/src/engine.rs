@@ -15,7 +15,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
-use crate::devdrop::{self, BuildWatcherManager};
 use crate::discovery::{self, DiscoveryService};
 use crate::network;
 use crate::sanitize::{
@@ -27,13 +26,11 @@ use crate::server;
 use crate::storage::{self, AppStorage};
 use crate::streaming_zip::{stream_zip_to_writer, ZipSourceEntry};
 use crate::types::{
-    AddTextRequest, AddWatcherRequest, AdbHdcDevice, AppSettings, AppStateSnapshot,
-    CollabDocState, CollabSyncResult, CollabUpdateRequest, ConnectedClient, DevInstallRequest,
-    ExportZipResult, FileMeta, HistoryQuery, HistoryRecord, InstallResult, ItemKind,
-    ItemRemovedPayload, NetworkInterfaceInfo, PackageMeta, PeerDevice, PulseWavePayload,
+    AddTextRequest, AppSettings, AppStateSnapshot, CollabDocState, CollabSyncResult,
+    CollabUpdateRequest, ConnectedClient, ExportZipResult, FileMeta, HistoryQuery, HistoryRecord,
+    ItemKind, ItemRemovedPayload, NetworkInterfaceInfo, PeerDevice, PulseWavePayload,
     RoomClearedPayload, RoomItem, RoomSecurityConfig, RoomSnapshotPayload, ShelfState, ToastEvent,
-    ToastLevel, TransferDirection, TransferProgressEvent, TransferStatus, WatchedFolder,
-    WsServerEvent,
+    ToastLevel, TransferDirection, TransferProgressEvent, TransferStatus, WsServerEvent,
 };
 use crate::{QDropError, CORE_VERSION};
 
@@ -238,7 +235,6 @@ struct MutableState {
     transfers: HashMap<String, TransferProgressEvent>,
     security: RoomSecurityConfig,
     settings: AppSettings,
-    watchers: Vec<WatchedFolder>,
     shelf: ShelfState,
     last_emitted_shelf: Option<ShelfState>,
     verified_pin_sessions: HashMap<String, Instant>,
@@ -267,7 +263,6 @@ struct EngineInner {
     ephemeral: bool,
     storage: AppStorage,
     discovery: RwLock<DiscoveryService>,
-    watcher_manager: BuildWatcherManager,
     server_task: RwLock<Option<JoinHandle<()>>>,
     ttl_started: AtomicBool,
     auth_epoch: AtomicU64,
@@ -287,15 +282,14 @@ pub struct QDropEngine {
 }
 
 impl QDropEngine {
-    /// 创建并初始化核心引擎（需在 Tokio 运行时上下文中调用，以便启动 Build Watcher 防抖任务）。
+    /// 创建并初始化核心引擎。
     ///
     /// - `data_dir` 为 `None` 时自动使用跨平台标准用户数据目录。
     pub fn new(data_dir: Option<PathBuf>) -> Result<Self, QDropError> {
         Self::new_with_mode(data_dir, false)
     }
 
-    /// 创建临时/CLI 模式核心引擎：不覆写桌面端 `settings.json`/`watchers.json`，
-    /// 且不恢复启动桌面端已配置的 Build Watchers。
+    /// 创建临时/CLI 模式核心引擎：不覆写桌面端 `settings.json`。
     pub fn new_ephemeral(data_dir: Option<PathBuf>) -> Result<Self, QDropError> {
         Self::new_with_mode(data_dir, true)
     }
@@ -311,11 +305,6 @@ impl QDropEngine {
         if has_custom_dir && (!settings_exists || ephemeral) {
             settings.download_dir = store.files_dir().to_string_lossy().to_string();
         }
-        let watchers = if ephemeral {
-            Vec::new()
-        } else {
-            store.load_watchers()
-        };
 
         let mut interfaces = network::list_interfaces(None);
         let preferred_ip = settings
@@ -368,16 +357,6 @@ impl QDropEngine {
         let (core_tx, _) = broadcast::channel::<CoreEvent>(256);
         let (auth_epoch_tx, _) = watch::channel::<u64>(0);
 
-        let engine_weak: Arc<RwLock<Option<QDropEngine>>> = Arc::new(RwLock::new(None));
-        let weak_for_watcher = engine_weak.clone();
-
-        let watcher_manager = BuildWatcherManager::new(Arc::new(move |watcher_id, path| {
-            let maybe_engine = weak_for_watcher.read().ok().and_then(|g| g.clone());
-            if let Some(eng) = maybe_engine {
-                eng.handle_watcher_file(&watcher_id, path);
-            }
-        }));
-
         let thumb_concurrency = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -390,7 +369,6 @@ impl QDropEngine {
             ephemeral,
             storage: store,
             discovery: RwLock::new(DiscoveryService::disabled(room_id)),
-            watcher_manager,
             server_task: RwLock::new(None),
             ttl_started: AtomicBool::new(false),
             auth_epoch: AtomicU64::new(0),
@@ -412,7 +390,6 @@ impl QDropEngine {
                 transfers: HashMap::new(),
                 security,
                 settings,
-                watchers,
                 shelf: ShelfState {
                     visible: false,
                     expanded: false,
@@ -425,9 +402,6 @@ impl QDropEngine {
         });
 
         let engine = Self { inner };
-        if let Ok(mut g) = engine_weak.write() {
-            *g = Some(engine.clone());
-        }
 
         // 启动时清理目标下载目录残留的 .part 临时上传文件（绝不触碰普通用户文件）
         let download_dir = engine.resolve_download_dir();
@@ -451,18 +425,6 @@ impl QDropEngine {
                 })
                 .await;
             });
-        }
-
-        // 挂载已启用的持久化 Build Watchers（临时/CLI 模式跳过）
-        if !ephemeral {
-            let initial_watchers = engine.dev_list_watchers();
-            for w in &initial_watchers {
-                if w.enabled {
-                    if let Err(err) = engine.inner.watcher_manager.start_watch(w) {
-                        tracing::warn!("恢复 Build Watcher [{}] 失败: {}", w.label, err);
-                    }
-                }
-            }
         }
 
         Ok(engine)
@@ -538,10 +500,9 @@ impl QDropEngine {
         self.emit_state_changed();
     }
 
-    /// 关闭整个引擎（HTTP 服务、mDNS 与 Build Watchers）。
+    /// 关闭整个引擎（HTTP 服务与 mDNS）。
     pub fn shutdown(&self) {
         self.stop_server();
-        self.inner.watcher_manager.stop_all();
     }
 
     fn stop_server_task(&self) {
@@ -763,7 +724,6 @@ impl QDropEngine {
             transfers,
             security: st.security.clone(),
             settings: st.settings.clone(),
-            watchers: st.watchers.clone(),
             shelf,
             host_pin_session: self.inner.host_pin_session.clone(),
             updated_at: now_millis(),
@@ -936,7 +896,7 @@ impl QDropEngine {
         Ok(added)
     }
 
-    /// 供异步 HTTP 接口使用：在 `spawn_blocking` 中解析图片尺寸与安装包元信息，避免阻塞 Tokio worker。
+    /// 供异步 HTTP 接口使用：在 `spawn_blocking` 中解析图片尺寸，避免阻塞 Tokio worker。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn register_uploaded_file_async(
         &self,
@@ -954,29 +914,21 @@ impl QDropEngine {
         emit_snapshot: bool,
     ) -> RoomItem {
         let mime_type = detect_mime(&sanitized_name, mime_hint.as_deref());
-        let kind = classify_item_kind(&sanitized_name, &mime_type);
         let has_thumbnail = is_thumbnailable_image(&sanitized_name, &mime_type);
         let path_clone = stored_path.clone();
-        let name_clone = sanitized_name.clone();
 
-        let precomputed = tokio::task::spawn_blocking(move || {
-            let dims = if has_thumbnail {
+        let precomputed = if has_thumbnail {
+            tokio::task::spawn_blocking(move || {
                 image::ImageReader::open(&path_clone)
                     .ok()
                     .and_then(|r| r.with_guessed_format().ok())
                     .and_then(|r| r.into_dimensions().ok())
-            } else {
-                None
-            };
-            let pkg_meta = if kind == ItemKind::Package {
-                devdrop::inspect_package_with_name(&path_clone, &name_clone)
-            } else {
-                None
-            };
-            (dims, pkg_meta)
-        })
-        .await
-        .ok();
+            })
+            .await
+            .ok()
+        } else {
+            Some(None)
+        };
 
         let item = self.create_and_insert_file_item(
             stored_path,
@@ -1015,7 +967,7 @@ impl QDropEngine {
         history_direction: TransferDirection,
         effective_single_use: bool,
         effective_ttl: Option<u64>,
-        precomputed_meta: Option<(Option<(u32, u32)>, Option<PackageMeta>)>,
+        precomputed_dims: Option<Option<(u32, u32)>>,
     ) -> (RoomItem, HistoryRecord) {
         let id = format!("it_{}", generate_short_id());
         let now = now_millis();
@@ -1027,23 +979,15 @@ impl QDropEngine {
         let kind = classify_item_kind(&file_name, &mime_type);
         let extension = extension_of(&file_name);
         let has_thumbnail = is_thumbnailable_image(&file_name, &mime_type);
-        let (dims, package_meta) = if let Some(pre) = precomputed_meta {
+        let dims = if let Some(pre) = precomputed_dims {
             pre
+        } else if has_thumbnail {
+            image::ImageReader::open(&local_path)
+                .ok()
+                .and_then(|r| r.with_guessed_format().ok())
+                .and_then(|r| r.into_dimensions().ok())
         } else {
-            let d = if has_thumbnail {
-                image::ImageReader::open(&local_path)
-                    .ok()
-                    .and_then(|r| r.with_guessed_format().ok())
-                    .and_then(|r| r.into_dimensions().ok())
-            } else {
-                None
-            };
-            let p = if kind == ItemKind::Package {
-                devdrop::inspect_package_with_name(&local_path, &file_name)
-            } else {
-                None
-            };
-            (d, p)
+            None
         };
 
         let download_url = format!("/files/{}", id);
@@ -1078,7 +1022,6 @@ impl QDropEngine {
                 width: dims.map(|d| d.0),
                 height: dims.map(|d| d.1),
                 duration_secs: None,
-                package_meta,
             }),
             sender_client_id,
             sender_device: sender_device.clone(),
@@ -1131,7 +1074,7 @@ impl QDropEngine {
         history_direction: TransferDirection,
         single_use: Option<bool>,
         ttl_secs: Option<u64>,
-        precomputed_meta: Option<(Option<(u32, u32)>, Option<PackageMeta>)>,
+        precomputed_dims: Option<Option<(u32, u32)>>,
     ) -> RoomItem {
         let (file_name, effective_single_use, eff_ttl) = {
             let st = self.read_state();
@@ -1159,7 +1102,7 @@ impl QDropEngine {
             history_direction,
             effective_single_use,
             eff_ttl,
-            precomputed_meta,
+            precomputed_dims,
         );
 
         {
@@ -1888,228 +1831,6 @@ impl QDropEngine {
         }
 
         Ok(events)
-    }
-
-    // ------------------------------------------------------------------------
-    // DevDrop：adb/hdc 探测、一键推装与 Build Watcher
-    // ------------------------------------------------------------------------
-
-    pub async fn dev_list_devices(&self) -> Vec<AdbHdcDevice> {
-        devdrop::detect_devices().await
-    }
-
-    pub async fn dev_install_package(&self, req: DevInstallRequest) -> InstallResult {
-        let resolved_path = if let Some(ref item_id) = req.item_id {
-            self.get_item_file_path(item_id)
-                .unwrap_or_else(|| PathBuf::from(&req.file_path))
-        } else {
-            PathBuf::from(&req.file_path)
-        };
-
-        let result = devdrop::install_package(&req, &resolved_path, Duration::from_secs(180)).await;
-        let size_bytes = std::fs::metadata(&resolved_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let file_name = req
-            .item_id
-            .as_deref()
-            .and_then(|id| self.get_item(id))
-            .and_then(|it| it.file_meta.map(|m| m.file_name))
-            .or_else(|| {
-                resolved_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-            })
-            .unwrap_or_else(|| "package".to_string());
-        let avg_speed = if result.duration_ms > 0 {
-            (size_bytes as f64 / (result.duration_ms as f64 / 1000.0)) as u64
-        } else {
-            0
-        };
-        if let Err(err) = self.inner.storage.insert_history(&HistoryRecord {
-            id: format!("hist_{}", generate_short_id()),
-            item_id: req.item_id.clone(),
-            kind: ItemKind::Package,
-            direction: TransferDirection::Install,
-            title: file_name.clone(),
-            file_name: Some(file_name),
-            local_path: Some(resolved_path.to_string_lossy().to_string()),
-            text_preview: None,
-            size_bytes,
-            duration_ms: result.duration_ms,
-            avg_speed_bytes_per_sec: avg_speed,
-            peer_device: req.device_id.clone(),
-            sha256: None,
-            status: if result.ok {
-                TransferStatus::Completed
-            } else {
-                TransferStatus::Failed
-            },
-            error: result.error.clone(),
-            created_at: now_millis(),
-        }) {
-            tracing::warn!("写入推装历史记录失败: {}", err);
-        }
-
-        if result.ok {
-            self.emit_toast(
-                ToastLevel::Success,
-                "安装包推装成功",
-                Some(format!("{} ({:.1}s)", req.device_id, result.duration_ms as f64 / 1000.0)),
-            );
-        } else {
-            self.emit_toast(
-                ToastLevel::Error,
-                "安装包推装失败",
-                result.error.clone(),
-            );
-        }
-        result
-    }
-
-    pub fn dev_list_watchers(&self) -> Vec<WatchedFolder> {
-        self.read_state().watchers.clone()
-    }
-
-    pub fn dev_add_watcher(&self, req: AddWatcherRequest) -> Result<WatchedFolder, QDropError> {
-        let path = PathBuf::from(&req.path);
-        if !path.exists() || !path.is_dir() {
-            return Err(QDropError::BadRequest(format!(
-                "监听目录不存在或不是文件夹: {}",
-                req.path
-            )));
-        }
-
-        let patterns = if req.patterns.is_empty() {
-            vec![
-                "*.apk".to_string(),
-                "*.hap".to_string(),
-                "*.hsp".to_string(),
-                "*.ipa".to_string(),
-            ]
-        } else {
-            req.patterns
-        };
-
-        let folder = WatchedFolder {
-            id: format!("wt_{}", generate_short_id()),
-            path: req.path,
-            label: req.label,
-            patterns,
-            auto_push: req.auto_push,
-            enabled: true,
-            last_triggered_at: None,
-            pushed_count: 0,
-        };
-
-        self.inner.watcher_manager.start_watch(&folder)?;
-        let watchers_snapshot = {
-            let mut st = self.write_state();
-            st.watchers.push(folder.clone());
-            st.watchers.clone()
-        };
-        if !self.inner.ephemeral {
-            if let Err(err) = self.inner.storage.save_watchers(&watchers_snapshot) {
-                tracing::warn!("保存监听器配置失败: {}", err);
-            }
-        }
-        self.emit_state_changed();
-        Ok(folder)
-    }
-
-    pub fn dev_remove_watcher(&self, id: &str) -> Result<bool, QDropError> {
-        self.inner.watcher_manager.stop_watch(id);
-        let (removed, snapshot) = {
-            let mut st = self.write_state();
-            let before = st.watchers.len();
-            st.watchers.retain(|w| w.id != id);
-            (st.watchers.len() != before, st.watchers.clone())
-        };
-        if removed {
-            if !self.inner.ephemeral {
-                if let Err(err) = self.inner.storage.save_watchers(&snapshot) {
-                    tracing::warn!("保存监听器配置失败: {}", err);
-                }
-            }
-            self.emit_state_changed();
-        }
-        Ok(removed)
-    }
-
-    pub fn dev_toggle_watcher(&self, id: &str, enabled: bool) -> Result<WatchedFolder, QDropError> {
-        let (updated, snapshot) = {
-            let mut st = self.write_state();
-            let Some(w) = st.watchers.iter_mut().find(|w| w.id == id) else {
-                return Err(QDropError::NotFound(format!("未找到监听器: {}", id)));
-            };
-            w.enabled = enabled;
-            (w.clone(), st.watchers.clone())
-        };
-
-        if enabled {
-            self.inner.watcher_manager.start_watch(&updated)?;
-        } else {
-            self.inner.watcher_manager.stop_watch(id);
-        }
-
-        if !self.inner.ephemeral {
-            if let Err(err) = self.inner.storage.save_watchers(&snapshot) {
-                tracing::warn!("保存监听器配置失败: {}", err);
-            }
-        }
-        self.emit_state_changed();
-        Ok(updated)
-    }
-
-    fn handle_watcher_file(&self, watcher_id: &str, path: PathBuf) {
-        let (should_push, label) = {
-            let st = self.read_state();
-            let Some(w) = st.watchers.iter().find(|w| w.id == watcher_id) else {
-                return;
-            };
-            if !w.enabled {
-                return;
-            }
-            (w.auto_push, w.label.clone())
-        };
-
-        let mut pushed_any = false;
-        if should_push {
-            let sender = format!("BuildWatcher · {}", label);
-            if let Ok(added) =
-                self.add_local_files_with_sender(vec![path.clone()], None, None, "watcher", &sender, true)
-            {
-                if !added.is_empty() {
-                    pushed_any = true;
-                    let fname = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    self.emit_toast(
-                        ToastLevel::Info,
-                        "检测到新构建产物已入房",
-                        Some(format!("{} · {}", label, fname)),
-                    );
-                }
-            }
-        }
-
-        let watchers_snapshot = {
-            let mut st = self.write_state();
-            if let Some(w) = st.watchers.iter_mut().find(|w| w.id == watcher_id) {
-                if pushed_any {
-                    w.last_triggered_at = Some(now_millis());
-                    w.pushed_count = w.pushed_count.saturating_add(1);
-                }
-            }
-            st.watchers.clone()
-        };
-        if pushed_any && !self.inner.ephemeral {
-            if let Err(err) = self.inner.storage.save_watchers(&watchers_snapshot) {
-                tracing::warn!("保存监听器计数失败: {}", err);
-            }
-        }
-        self.emit_state_changed();
     }
 
     // ------------------------------------------------------------------------

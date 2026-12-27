@@ -4,15 +4,14 @@ use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-use qdrop_core::devdrop;
 use qdrop_core::network;
 use qdrop_core::sanitize;
 use qdrop_core::server;
 use qdrop_core::storage::AppStorage;
 use qdrop_core::types::{
-    AccessMode, AddTextRequest, AppSettings, CollabDocState, CollabUpdateRequest, DevicePlatform,
-    HistoryQuery, HistoryRecord, ItemKind, PackageKind, PinAuthRequest, PinAuthResponse, RoomItem,
-    RoomSecurityConfig, SessionInfo, TransferDirection, TransferStatus,
+    AccessMode, AddTextRequest, AppSettings, CollabDocState, CollabUpdateRequest, HistoryQuery,
+    HistoryRecord, ItemKind, PinAuthRequest, PinAuthResponse, RoomItem, RoomSecurityConfig,
+    SessionInfo, TransferDirection, TransferStatus,
 };
 use qdrop_core::QDropEngine;
 use sha2::{Digest, Sha256};
@@ -120,6 +119,13 @@ fn test_package_mimes_coverage() {
         "application/vnd.harmonyos.hsp"
     );
     assert_eq!(sanitize::detect_mime("release.app", None), "application/octet-stream");
+    assert_eq!(sanitize::classify_item_kind("demo.apk", "application/octet-stream"), ItemKind::Package);
+    assert_eq!(sanitize::classify_item_kind("entry.hap", "application/octet-stream"), ItemKind::Package);
+    assert_eq!(sanitize::classify_item_kind("shared.hsp", "application/octet-stream"), ItemKind::Package);
+    assert_eq!(sanitize::classify_item_kind("app.ipa", "application/octet-stream"), ItemKind::Package);
+    assert_eq!(sanitize::classify_item_kind("setup.msi", "application/octet-stream"), ItemKind::Package);
+    assert_eq!(sanitize::classify_item_kind("installer.dmg", "application/octet-stream"), ItemKind::Package);
+    assert_eq!(sanitize::classify_item_kind("tool.exe", "application/octet-stream"), ItemKind::Package);
 }
 
 #[tokio::test]
@@ -606,77 +612,6 @@ fn test_sqlite_wal_history_pagination_search_delete_clear() {
     assert!(empty.is_empty());
 }
 
-#[test]
-fn test_devdrop_hap_hsp_ipa_meta_and_fallback() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    // 1. 构造 HarmonyOS .hap (Stage 模型 module.json)
-    let hap_path = tmp.path().join("entry-default-signed.hap");
-    {
-        let f = std::fs::File::create(&hap_path).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default();
-        z.start_file("module.json", opts).unwrap();
-        z.write_all(
-            br#"{
-                "app": {
-                    "bundleName": "com.bertxuan.qdrop.harmony",
-                    "versionName": "2.0.1",
-                    "versionCode": 20001,
-                    "label": "QDrop Harmony"
-                },
-                "module": { "name": "entry" }
-            }"#,
-        )
-        .unwrap();
-        z.finish().unwrap();
-    }
-    let hap_meta = devdrop::inspect_package(&hap_path).expect("HAP 元信息应解析成功");
-    assert_eq!(hap_meta.kind, PackageKind::Hap);
-    assert_eq!(hap_meta.target_platform, DevicePlatform::HarmonyOs);
-    assert_eq!(
-        hap_meta.package_name.as_deref(),
-        Some("com.bertxuan.qdrop.harmony")
-    );
-    assert_eq!(hap_meta.version_name.as_deref(), Some("2.0.1"));
-    assert_eq!(hap_meta.version_code.as_deref(), Some("20001"));
-    assert_eq!(hap_meta.app_name.as_deref(), Some("QDrop Harmony"));
-
-    // 2. 构造 iOS .ipa (Info.plist)
-    let ipa_path = tmp.path().join("Demo.ipa");
-    {
-        let f = std::fs::File::create(&ipa_path).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default();
-        z.start_file("Payload/Demo.app/Info.plist", opts).unwrap();
-        z.write_all(
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0"><dict>
-                <key>CFBundleIdentifier</key><string>com.bertxuan.demo</string>
-                <key>CFBundleDisplayName</key><string>Demo iOS</string>
-                <key>CFBundleShortVersionString</key><string>1.2.3</string>
-                <key>CFBundleVersion</key><string>42</string>
-            </dict></plist>"#,
-        )
-        .unwrap();
-        z.finish().unwrap();
-    }
-    let ipa_meta = devdrop::inspect_package(&ipa_path).expect("IPA 元信息应解析成功");
-    assert_eq!(ipa_meta.kind, PackageKind::Ipa);
-    assert_eq!(ipa_meta.target_platform, DevicePlatform::Ios);
-    assert_eq!(ipa_meta.package_name.as_deref(), Some("com.bertxuan.demo"));
-    assert_eq!(ipa_meta.app_name.as_deref(), Some("Demo iOS"));
-
-    // 3. 损坏的 APK 应优雅降级为平台+扩展名，绝不 panic
-    let bad_apk = tmp.path().join("broken.apk");
-    std::fs::write(&bad_apk, b"not a zip at all").unwrap();
-    let apk_meta = devdrop::inspect_package(&bad_apk).expect("损坏 APK 必须优雅降级返回");
-    assert_eq!(apk_meta.kind, PackageKind::Apk);
-    assert_eq!(apk_meta.target_platform, DevicePlatform::Android);
-    assert_eq!(apk_meta.package_name, None);
-}
-
 #[tokio::test]
 async fn test_single_use_and_thumb_generation() {
     let (engine, base, tmp) = spawn_test_server().await;
@@ -804,25 +739,16 @@ async fn test_upload_hap_and_png_meta_and_thumb() {
     let decoded = image::load_from_memory(&thumb_resp.bytes().await.unwrap()).unwrap();
     assert!(decoded.width() > 0 && decoded.height() > 0);
 
-    // 校验 .hap 安装包元信息完整解析
+    // 校验 .hap 按扩展名归类为简洁安装包类别 ItemKind::Package
     let hap_item = items
         .iter()
         .find(|i| i.title == "qdrop-e2e-demo.hap")
         .expect("应包含上传的 HAP");
     assert_eq!(hap_item.kind, ItemKind::Package);
-    let pkg = hap_item
-        .file_meta
-        .as_ref()
-        .unwrap()
-        .package_meta
-        .as_ref()
-        .expect("上传的 .hap 必须解析出 packageMeta");
-    assert_eq!(pkg.kind, PackageKind::Hap);
-    assert_eq!(pkg.target_platform, DevicePlatform::HarmonyOs);
-    assert_eq!(pkg.package_name.as_deref(), Some("com.bertxuan.qdrop.e2e"));
-    assert_eq!(pkg.version_name.as_deref(), Some("2.0.0"));
-    assert_eq!(pkg.version_code.as_deref(), Some("200"));
-    assert_eq!(pkg.app_name.as_deref(), Some("QDrop E2E"));
+    assert_eq!(
+        hap_item.file_meta.as_ref().unwrap().extension.as_deref(),
+        Some("hap")
+    );
 }
 
 // ============================================================================
@@ -835,14 +761,14 @@ async fn test_host_pin_session_and_legacy_settings_compat() {
     let host_pin = engine.host_pin_session().to_string();
     assert!(!host_pin.is_empty());
 
-    // 老版本 settings.json 缺少 shelfEdge 应零报错反序列化并默认 "right"
+    // 老版本 settings.json 含历史未知字段 devMode=true 且缺少 shelfEdge 应零报错反序列化并默认 "right"
     let legacy_json = r#"{
         "deviceName": "OldPC",
         "downloadDir": "",
         "preferredPort": 8080,
         "preferredInterface": null,
         "theme": "dark",
-        "devMode": false,
+        "devMode": true,
         "autoOpenReceived": false,
         "soundEnabled": true,
         "globalHotkeyShelf": "Alt+Shift+Q",
@@ -1261,78 +1187,6 @@ async fn test_pin_rate_limit_429() {
         .await
         .unwrap();
     assert_eq!(r6.status(), 429);
-}
-
-#[test]
-fn test_parse_hdc_devices_filters_empty_and_status_tags() {
-    assert!(devdrop::parse_hdc_devices("[Empty]\r\thdc\r\n").is_empty());
-    assert!(devdrop::parse_hdc_devices("[Empty]\n").is_empty());
-    assert!(devdrop::parse_hdc_devices("Empty\n[Fail]\tmsg\nError: daemon offline\n").is_empty());
-
-    let devices = devdrop::parse_hdc_devices(
-        "[Empty]\r\thdc\r\nHDC_TEST_SERIAL_0001\tUSB\tConnected\tlocalhost\thdc\r\n",
-    );
-    assert_eq!(devices.len(), 1);
-    assert_eq!(devices[0].id, "HDC_TEST_SERIAL_0001");
-    assert_eq!(devices[0].state, "device");
-}
-
-#[test]
-fn test_devdrop_install_semantic_ok_avoids_path_false_positives() {
-    // 1. hdc [Info] 路径/包名包含 error:、[fail]、install_failed 时仍应判定安装成功
-    assert!(devdrop::is_install_output_success(
-        true,
-        "[Info]App install path:F:\\builds\\error:test\\[fail]\\install_failed_demo.hap msg:install bundle successfully.\nAppMod finish\n",
-        "",
-    ));
-    assert!(devdrop::is_install_output_success(
-        true,
-        "[Info]App install path:/tmp/com.example.error:app/entry.hap\nSuccess\n",
-        "",
-    ));
-    assert!(devdrop::is_install_output_success(
-        true,
-        "Performing Streamed Install\nSuccess\n",
-        "",
-    ));
-
-    // 2. 明确失败签名必须准确拦截
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "Performing Streamed Install\nFailure [INSTALL_FAILED_VERSION_DOWNGRADE: downgrade]",
-        "",
-    ));
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "",
-        "adb: failed to install demo.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]",
-    ));
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "[Fail]ExecuteCommand need connect-key? please confirm a device by help info",
-        "",
-    ));
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "[Info]App install path:C:\\demo.hap msg:error: failed to install bundle. code:9568320",
-        "",
-    ));
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "",
-        "error: no devices/emulators found",
-    ));
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "",
-        "adb: error: cannot connect to daemon",
-    ));
-    assert!(!devdrop::is_install_output_success(
-        true,
-        "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
-        "",
-    ));
-    assert!(!devdrop::is_install_output_success(false, "Success\n", ""));
 }
 
 #[tokio::test]

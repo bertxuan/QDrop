@@ -245,7 +245,7 @@ pub fn detect_mime(file_name: &str, hint: Option<&str>) -> String {
 /// 判断文件对应的房间条目类别。
 pub fn classify_item_kind(file_name: &str, mime: &str) -> ItemKind {
     if let Some(ext) = extension_of(file_name) {
-        if matches!(ext.as_str(), "apk" | "ipa" | "hap" | "hsp" | "app") {
+        if matches!(ext.as_str(), "apk" | "ipa" | "hap" | "hsp" | "app" | "msi" | "dmg" | "exe") {
             return ItemKind::Package;
         }
         if matches!(

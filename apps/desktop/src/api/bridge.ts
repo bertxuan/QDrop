@@ -1,18 +1,14 @@
 import {
   TAURI_COMMANDS,
   TAURI_EVENTS,
-  type AdbHdcDevice,
-  type AddWatcherRequest,
   type AppSettings,
   type AppStateSnapshot,
   type CollabDocState,
   type CollabSyncResult,
   type CollabUpdateRequest,
-  type DevToolKind,
   type ExportZipResult,
   type HistoryRecord,
   type HotkeyTriggeredPayload,
-  type InstallResult,
   type PeerDevice,
   type PulseWavePayload,
   type RoomItem,
@@ -20,11 +16,9 @@ import {
   type ShelfState,
   type ToastEvent,
   type TransferProgressEvent,
-  type WatchedFolder,
   type WsServerEvent,
 } from '@qdrop/shared-types';
 import {
-  createMockDevices,
   createMockHistory,
   createMockState,
 } from './mockData';
@@ -48,7 +42,6 @@ type MockListener<T> = (payload: T) => void;
 
 class MockStore {
   state: AppStateSnapshot = createMockState();
-  devices: AdbHdcDevice[] = createMockDevices();
   history: HistoryRecord[] = createMockHistory();
   alwaysOnTop = false;
   private stateListeners = new Set<MockListener<AppStateSnapshot>>();
@@ -118,15 +111,8 @@ function guessItemKind(fileName: string): RoomItem['kind'] {
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic'].includes(ext)) return 'image';
   if (['mp4', 'mov', 'mkv', 'webm', 'avi'].includes(ext)) return 'video';
   if (['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg'].includes(ext)) return 'audio';
-  if (['apk', 'hap', 'hsp', 'app', 'ipa'].includes(ext)) return 'package';
+  if (['apk', 'hap', 'hsp', 'app', 'ipa', 'msi', 'exe', 'dmg'].includes(ext)) return 'package';
   return 'file';
-}
-
-function guessPackageKind(ext: string): 'apk' | 'hap' | 'hsp' | 'app' | 'ipa' | 'other' {
-  if (ext === 'apk' || ext === 'hap' || ext === 'hsp' || ext === 'app' || ext === 'ipa') {
-    return ext;
-  }
-  return 'other';
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -134,7 +120,7 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   return core.invoke<T>(cmd, args);
 }
 
-/* ==================== 27 个 TAURI_COMMANDS 严格映射 ==================== */
+/* ==================== TAURI_COMMANDS 严格映射 ==================== */
 
 export async function getAppState(): Promise<AppStateSnapshot> {
   if (isTauriEnv()) {
@@ -160,17 +146,6 @@ export async function addLocalFiles(
     const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? null) : null;
     const kind = guessItemKind(fileName);
     const id = uid('item');
-    const pkgMeta =
-      kind === 'package' && ext
-        ? {
-            kind: guessPackageKind(ext),
-            packageName: `com.local.${fileName.replace(/\.[^.]+$/, '').slice(0, 12).toLowerCase()}`,
-            appName: fileName.replace(/\.[^.]+$/, ''),
-            versionName: '1.0.0',
-            versionCode: '1',
-            targetPlatform: ext === 'apk' ? ('android' as const) : ext === 'ipa' ? ('ios' as const) : ('harmonyOs' as const),
-          }
-        : null;
 
     return {
       id,
@@ -192,7 +167,6 @@ export async function addLocalFiles(
         width: null,
         height: null,
         durationSecs: null,
-        packageMeta: pkgMeta,
       },
       senderClientId: 'host',
       senderDevice: mock.state.settings.deviceName,
@@ -644,125 +618,6 @@ export async function sendPulseWave(
   };
   mock.emitWs({ type: 'pulseWave', payload });
   return payload;
-}
-
-export async function devListDevices(): Promise<AdbHdcDevice[]> {
-  if (isTauriEnv()) {
-    return tauriInvoke<AdbHdcDevice[]>(TAURI_COMMANDS.DEV_LIST_DEVICES);
-  }
-  return structuredClone(mock.devices);
-}
-
-export async function devInstallPackage(
-  deviceId: string,
-  kind: DevToolKind,
-  filePath: string,
-  itemId?: string,
-): Promise<InstallResult> {
-  if (isTauriEnv()) {
-    return tauriInvoke<InstallResult>(TAURI_COMMANDS.DEV_INSTALL_PACKAGE, {
-      deviceId,
-      kind,
-      filePath,
-      itemId,
-    });
-  }
-  const start = Date.now();
-  await new Promise<void>((resolve) => setTimeout(resolve, 680));
-  const fileName = filePath.split(/[/\\]/).pop() || filePath;
-  const cmd = kind === 'hdc' ? `hdc -t ${deviceId} install -r "${filePath}"` : `adb -s ${deviceId} install -r "${filePath}"`;
-  const stdout =
-    kind === 'hdc'
-      ? `$ ${cmd}\n[Info]App install path:${filePath}\nmsg:install bundle successfully.\nAppMod finish`
-      : `$ ${cmd}\nPerforming Streamed Install\nSuccess`;
-  const result: InstallResult = {
-    ok: true,
-    deviceId,
-    kind,
-    filePath,
-    durationMs: Date.now() - start,
-    stdout,
-    stderr: '',
-    error: null,
-  };
-  mock.history.unshift({
-    id: uid('hist'),
-    itemId: itemId ?? null,
-    kind: 'package',
-    direction: 'install',
-    title: fileName,
-    fileName,
-    localPath: filePath,
-    textPreview: null,
-    sizeBytes: 36_400_000,
-    durationMs: result.durationMs,
-    avgSpeedBytesPerSec: 18_200_000,
-    peerDevice: `${deviceId} (${kind})`,
-    sha256: null,
-    status: 'completed',
-    error: null,
-    createdAt: Date.now(),
-  });
-  return result;
-}
-
-export async function devListWatchers(): Promise<WatchedFolder[]> {
-  if (isTauriEnv()) {
-    return tauriInvoke<WatchedFolder[]>(TAURI_COMMANDS.DEV_LIST_WATCHERS);
-  }
-  return structuredClone(mock.state.watchers);
-}
-
-export async function devAddWatcher(req: AddWatcherRequest): Promise<WatchedFolder> {
-  if (isTauriEnv()) {
-    return tauriInvoke<WatchedFolder>(TAURI_COMMANDS.DEV_ADD_WATCHER, { req });
-  }
-  const watcher: WatchedFolder = {
-    id: uid('watch'),
-    path: req.path,
-    label: req.label,
-    patterns: req.patterns,
-    autoPush: req.autoPush,
-    enabled: true,
-    lastTriggeredAt: null,
-    pushedCount: 0,
-  };
-  mock.state.watchers = [watcher, ...mock.state.watchers];
-  mock.emitState();
-  return structuredClone(watcher);
-}
-
-export async function devRemoveWatcher(id: string): Promise<void> {
-  if (isTauriEnv()) {
-    return tauriInvoke<void>(TAURI_COMMANDS.DEV_REMOVE_WATCHER, { id });
-  }
-  mock.state.watchers = mock.state.watchers.filter((w) => w.id !== id);
-  mock.emitState();
-}
-
-export async function devToggleWatcher(
-  id: string,
-  enabled: boolean,
-): Promise<WatchedFolder> {
-  if (isTauriEnv()) {
-    return tauriInvoke<WatchedFolder>(TAURI_COMMANDS.DEV_TOGGLE_WATCHER, {
-      id,
-      enabled,
-    });
-  }
-  let updated: WatchedFolder | null = null;
-  mock.state.watchers = mock.state.watchers.map((w) => {
-    if (w.id === id) {
-      updated = { ...w, enabled };
-      return updated;
-    }
-    return w;
-  });
-  mock.emitState();
-  if (!updated) {
-    throw new Error('未找到对应的构建监听目录');
-  }
-  return structuredClone(updated);
 }
 
 /* ==================== 协作文档 REST 同步（对齐 PROTOCOL.md §2） ==================== */

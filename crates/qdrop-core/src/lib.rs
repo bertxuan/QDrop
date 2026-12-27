@@ -4,7 +4,6 @@
 //! 既供桌面端 `apps/desktop/src-tauri` 与命令行 `crates/qdrop-cli` 调用，
 //! 也为未来编译为 HarmonyOS NEXT `.so`（NAPI）保留清晰边界。
 
-pub mod devdrop;
 pub mod discovery;
 pub mod engine;
 pub mod network;

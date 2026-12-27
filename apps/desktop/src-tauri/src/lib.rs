@@ -75,7 +75,7 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // QDropEngine::new 需要在 Tokio 运行时上下文中调用以初始化 BuildWatcherManager
+            // QDropEngine::new 需要在 Tokio 运行时上下文中调用以启动后台异步维护任务
             let engine = tauri::async_runtime::block_on(async { QDropEngine::new(None) })
                 .map_err(|e| std::io::Error::other(format!("初始化 QDrop 核心引擎失败: {}", e)))?;
 
@@ -145,12 +145,6 @@ pub fn run() {
             commands::show_main_window,
             commands::list_peers,
             commands::send_to_peer,
-            commands::dev_list_devices,
-            commands::dev_install_package,
-            commands::dev_list_watchers,
-            commands::dev_add_watcher,
-            commands::dev_remove_watcher,
-            commands::dev_toggle_watcher,
             commands::send_pulse_wave,
             commands::export_room_zip,
         ])

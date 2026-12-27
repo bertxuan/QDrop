@@ -38,11 +38,10 @@ use crate::sanitize::{
 };
 use crate::streaming_zip::{stream_zip_to_writer, ZipSourceEntry};
 use crate::types::{
-    AccessMode, AddTextRequest, AddWatcherRequest, ApiErrorBody, CollabUpdateRequest,
-    DevInstallRequest, DevicePlatform, HealthResponse, HistoryQuery, HistoryRecord, ItemKind,
-    PinAuthRequest, PinAuthResponse, PingPongPayload, SendToPeerRequest, SessionInfo, ToastLevel,
-    ToggleWatcherRequest, TransferDirection, TransferProgressEvent, TransferStatus, WsClientEvent,
-    WsServerEvent,
+    AccessMode, AddTextRequest, ApiErrorBody, CollabUpdateRequest, DevicePlatform, HealthResponse,
+    HistoryQuery, HistoryRecord, ItemKind, PinAuthRequest, PinAuthResponse, PingPongPayload,
+    SendToPeerRequest, SessionInfo, ToastLevel, TransferDirection, TransferProgressEvent,
+    TransferStatus, WsClientEvent, WsServerEvent,
 };
 use crate::{WebAssets, CORE_VERSION};
 
@@ -120,17 +119,6 @@ pub fn build_router(engine: QDropEngine) -> Router {
         .route(
             "/api/peer/drop",
             post(api_peer_drop).layer(DefaultBodyLimit::disable()),
-        )
-        // DevDrop
-        .route("/api/dev/devices", get(api_dev_devices))
-        .route("/api/dev/install", post(api_dev_install))
-        .route(
-            "/api/dev/watchers",
-            get(api_dev_list_watchers).post(api_dev_add_watcher),
-        )
-        .route(
-            "/api/dev/watchers/{id}",
-            delete(api_dev_remove_watcher).patch(api_dev_toggle_watcher),
         )
         // 静态 PWA 资源回落
         .fallback(static_fallback)
@@ -455,7 +443,6 @@ async fn api_session(
         token_enabled: sec.token_enabled,
         require_pin: sec.require_pin,
         pin_verified: auth.pin_verified,
-        dev_mode: settings.dev_mode,
         client_count: engine.list_clients().len(),
         item_count: if auth.pin_verified { items.len() } else { 0 },
         server_time: now_millis(),
@@ -2102,161 +2089,6 @@ async fn api_peer_drop(
             "UNSUPPORTED_MEDIA_TYPE",
             "仅支持 multipart/form-data 或 application/json",
         )
-    }
-}
-
-// ============================================================================
-// DevDrop 路由
-// ============================================================================
-
-async fn api_dev_devices(
-    State(engine): State<QDropEngine>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    let auth = match check_auth(
-        &engine,
-        &headers,
-        q.t.as_deref(),
-        q.pin_session.as_deref(),
-        true,
-        false,
-    ) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let devices = engine.dev_list_devices().await;
-    attach_token_cookie(Json(devices).into_response(), auth.set_token_cookie)
-}
-
-async fn api_dev_install(
-    State(engine): State<QDropEngine>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(req): Json<DevInstallRequest>,
-) -> Response {
-    let auth = match check_auth(
-        &engine,
-        &headers,
-        q.t.as_deref(),
-        q.pin_session.as_deref(),
-        true,
-        true,
-    ) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-
-    let result = engine.dev_install_package(req).await;
-    attach_token_cookie(Json(result).into_response(), auth.set_token_cookie)
-}
-
-async fn api_dev_list_watchers(
-    State(engine): State<QDropEngine>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    let auth = match check_auth(
-        &engine,
-        &headers,
-        q.t.as_deref(),
-        q.pin_session.as_deref(),
-        true,
-        false,
-    ) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    attach_token_cookie(
-        Json(engine.dev_list_watchers()).into_response(),
-        auth.set_token_cookie,
-    )
-}
-
-async fn api_dev_add_watcher(
-    State(engine): State<QDropEngine>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(req): Json<AddWatcherRequest>,
-) -> Response {
-    let auth = match check_auth(
-        &engine,
-        &headers,
-        q.t.as_deref(),
-        q.pin_session.as_deref(),
-        true,
-        true,
-    ) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-
-    match engine.dev_add_watcher(req) {
-        Ok(w) => attach_token_cookie(
-            (StatusCode::CREATED, Json(w)).into_response(),
-            auth.set_token_cookie,
-        ),
-        Err(crate::QDropError::BadRequest(m)) => {
-            api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", m)
-        }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.to_string()),
-    }
-}
-
-async fn api_dev_remove_watcher(
-    State(engine): State<QDropEngine>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    let auth = match check_auth(
-        &engine,
-        &headers,
-        q.t.as_deref(),
-        q.pin_session.as_deref(),
-        true,
-        true,
-    ) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-
-    match engine.dev_remove_watcher(&id) {
-        Ok(true) => attach_token_cookie(
-            Json(serde_json::json!({ "ok": true })).into_response(),
-            auth.set_token_cookie,
-        ),
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "监听器不存在"),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.to_string()),
-    }
-}
-
-async fn api_dev_toggle_watcher(
-    State(engine): State<QDropEngine>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(req): Json<ToggleWatcherRequest>,
-) -> Response {
-    let auth = match check_auth(
-        &engine,
-        &headers,
-        q.t.as_deref(),
-        q.pin_session.as_deref(),
-        true,
-        true,
-    ) {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-
-    match engine.dev_toggle_watcher(&id, req.enabled) {
-        Ok(w) => attach_token_cookie(Json(w).into_response(), auth.set_token_cookie),
-        Err(crate::QDropError::NotFound(m)) => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", m),
-        Err(crate::QDropError::BadRequest(m)) => {
-            api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", m)
-        }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.to_string()),
     }
 }
 

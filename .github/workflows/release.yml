@@ -17,16 +17,8 @@ permissions:
 
 jobs:
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
+    name: Build macOS (aarch64 + x64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch: aarch64
-          - target: x86_64-apple-darwin
-            arch: x64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -60,15 +52,15 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Setup Rust stable (${{ matrix.target }})
+      - name: Setup Rust stable (aarch64-apple-darwin, x86_64-apple-darwin)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: macos-release-${{ matrix.target }}
+          shared-key: macos-release-all
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -79,43 +71,56 @@ jobs:
       - name: Build desktop frontend
         run: pnpm --filter @qdrop/desktop build
 
-      - name: Build macOS DMG bundle (${{ matrix.target }})
-        run: pnpm --filter @qdrop/desktop exec tauri build --target ${{ matrix.target }} --bundles dmg
+      - name: Build macOS DMG bundle (aarch64-apple-darwin)
+        run: pnpm --filter @qdrop/desktop exec tauri build --target aarch64-apple-darwin --bundles dmg
 
-      - name: Build macOS CLI binary (${{ matrix.target }})
-        run: cargo build --release --target ${{ matrix.target }} -p qdrop-cli
+      - name: Build macOS CLI binary (aarch64-apple-darwin)
+        run: cargo build --release --target aarch64-apple-darwin -p qdrop-cli
+
+      - name: Build macOS DMG bundle (x86_64-apple-darwin)
+        run: pnpm --filter @qdrop/desktop exec tauri build --target x86_64-apple-darwin --bundles dmg
+
+      - name: Build macOS CLI binary (x86_64-apple-darwin)
+        run: cargo build --release --target x86_64-apple-darwin -p qdrop-cli
 
       - name: Stage macOS release artifacts
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           rm -rf release-assets
           mkdir -p release-assets
 
-          DMG_SRC="$(find "target/${TARGET}/release/bundle/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
-          if [ -z "$DMG_SRC" ] || [ ! -f "$DMG_SRC" ]; then
-            echo "::error::DMG artifact not found under target/${TARGET}/release/bundle/dmg"
-            exit 1
-          fi
-          cp "$DMG_SRC" "release-assets/QDrop_${TAG}_${ARCH}.dmg"
+          stage_arch() {
+            local target="$1"
+            local arch="$2"
 
-          CLI_SRC="target/${TARGET}/release/qdrop"
-          if [ ! -f "$CLI_SRC" ]; then
-            echo "::error::CLI binary not found at ${CLI_SRC}"
-            exit 1
-          fi
-          tar -czf "release-assets/qdrop-macos-${ARCH}.tar.gz" -C "target/${TARGET}/release" qdrop
+            local dmg_src
+            dmg_src="$(find "target/${target}/release/bundle/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+            if [ -z "$dmg_src" ] || [ ! -f "$dmg_src" ]; then
+              echo "::error::DMG artifact not found under target/${target}/release/bundle/dmg"
+              exit 1
+            fi
+            cp "$dmg_src" "release-assets/QDrop_${TAG}_${arch}.dmg"
+
+            local cli_src="target/${target}/release/qdrop"
+            if [ ! -f "$cli_src" ]; then
+              echo "::error::CLI binary not found at ${cli_src}"
+              exit 1
+            fi
+            tar -czf "release-assets/qdrop-macos-${arch}.tar.gz" -C "target/${target}/release" qdrop
+          }
+
+          stage_arch aarch64-apple-darwin aarch64
+          stage_arch x86_64-apple-darwin x64
 
           ls -lh release-assets
 
-      - name: Upload macOS artifact (${{ matrix.arch }})
+      - name: Upload macOS artifact (aarch64 + x64)
         uses: actions/upload-artifact@v4
         with:
-          name: qdrop-macos-${{ matrix.arch }}
+          name: qdrop-macos
           path: release-assets/*
           if-no-files-found: error
           retention-days: 7

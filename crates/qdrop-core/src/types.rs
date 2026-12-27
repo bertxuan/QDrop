@@ -36,18 +36,6 @@ pub enum ItemKind {
     Link,
 }
 
-/// 移动端/鸿蒙安装包类型。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum PackageKind {
-    Apk,
-    Hap,
-    Hsp,
-    App,
-    Ipa,
-    Other,
-}
-
 /// 房间读写权限模式。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -94,14 +82,6 @@ pub enum DevicePlatform {
     Unknown,
 }
 
-/// DevDrop 推装工具类型。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum DevToolKind {
-    Adb,
-    Hdc,
-}
-
 /// 外观主题偏好。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -122,18 +102,6 @@ pub enum ToastLevel {
     Error,
 }
 
-/// 安装包扩展元数据（`.apk` / `.hap` / `.hsp` / `.app` / `.ipa`）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PackageMeta {
-    pub kind: PackageKind,
-    pub package_name: Option<String>,
-    pub app_name: Option<String>,
-    pub version_name: Option<String>,
-    pub version_code: Option<String>,
-    pub target_platform: DevicePlatform,
-}
-
 /// 文件条目元数据。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -151,7 +119,6 @@ pub struct FileMeta {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration_secs: Option<u64>,
-    pub package_meta: Option<PackageMeta>,
 }
 
 /// 统一房间条目。
@@ -322,7 +289,6 @@ pub struct AppSettings {
     pub preferred_port: u16,
     pub preferred_interface: Option<String>,
     pub theme: ThemePreference,
-    pub dev_mode: bool,
     pub auto_open_received: bool,
     pub sound_enabled: bool,
     pub global_hotkey_shelf: String,
@@ -341,7 +307,6 @@ impl Default for AppSettings {
             preferred_port: 8080,
             preferred_interface: None,
             theme: ThemePreference::System,
-            dev_mode: false,
             auto_open_received: false,
             sound_enabled: true,
             global_hotkey_shelf: "Alt+Shift+Q".to_string(),
@@ -373,47 +338,6 @@ pub struct HistoryRecord {
     pub status: TransferStatus,
     pub error: Option<String>,
     pub created_at: i64,
-}
-
-/// Android (`adb`) / HarmonyOS (`hdc`) 设备信息。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AdbHdcDevice {
-    pub id: String,
-    pub kind: DevToolKind,
-    pub name: String,
-    pub model: Option<String>,
-    pub os_version: Option<String>,
-    pub state: String,
-    pub is_emulator: bool,
-}
-
-/// DevDrop 构建产物监听目录。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WatchedFolder {
-    pub id: String,
-    pub path: String,
-    pub label: String,
-    pub patterns: Vec<String>,
-    pub auto_push: bool,
-    pub enabled: bool,
-    pub last_triggered_at: Option<i64>,
-    pub pushed_count: u64,
-}
-
-/// DevDrop 安装包推装结果。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallResult {
-    pub ok: bool,
-    pub device_id: String,
-    pub kind: DevToolKind,
-    pub file_path: String,
-    pub duration_ms: u64,
-    pub stdout: String,
-    pub stderr: String,
-    pub error: Option<String>,
 }
 
 /// 悬浮胶囊窗口状态（Tauri Event）。
@@ -545,7 +469,6 @@ pub struct SessionInfo {
     pub token_enabled: bool,
     pub require_pin: bool,
     pub pin_verified: bool,
-    pub dev_mode: bool,
     pub client_count: usize,
     pub item_count: usize,
     pub server_time: i64,
@@ -589,33 +512,6 @@ pub struct HistoryQuery {
     pub q: Option<String>,
 }
 
-/// DevDrop 安装请求。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DevInstallRequest {
-    pub device_id: String,
-    pub kind: DevToolKind,
-    pub file_path: String,
-    pub item_id: Option<String>,
-}
-
-/// 新增监听目录请求。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AddWatcherRequest {
-    pub path: String,
-    pub label: String,
-    pub patterns: Vec<String>,
-    pub auto_push: bool,
-}
-
-/// 启停监听目录请求。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ToggleWatcherRequest {
-    pub enabled: bool,
-}
-
 /// 向局域网节点发送请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -652,7 +548,6 @@ pub struct AppStateSnapshot {
     pub transfers: Vec<TransferProgressEvent>,
     pub security: RoomSecurityConfig,
     pub settings: AppSettings,
-    pub watchers: Vec<WatchedFolder>,
     pub shelf: ShelfState,
     /// 桌面宿主机专属免 PIN 会话令牌（仅桌面 IPC 可见，绝不下发外部 WS/HTTP）。
     pub host_pin_session: String,

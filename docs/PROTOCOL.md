@@ -1,6 +1,6 @@
-# QDrop 2.0 通信与跨层协议契约（PROTOCOL）
+# QDrop 通信与跨层协议契约（PROTOCOL）
 
-> **版本**：v2.0.0（黄金冻结契约）  
+> **版本**：v1.0.1（已精简移除 DevDrop 相关接口、监听器与 `PackageMeta` 类型）  
 > **单一事实来源（Single Source of Truth）**：  
 > - Rust：`crates/qdrop-core/src/types.rs`  
 > - TypeScript：`packages/shared-types/src/index.ts`  
@@ -36,7 +36,7 @@
 
 ### 1.3 时间与 ID 规范
 - 所有时间戳均为 Unix 毫秒整数（`i64` / `number`，字段后缀 `At` 或 `ts`）。
-- 所有条目/设备/监听器 ID 均为字符串（UUIDv4 或短随机 Base62 ID）。
+- 所有条目/设备 ID 均为字符串（UUIDv4 或短随机 Base62 ID）。
 
 ---
 
@@ -62,14 +62,10 @@
 | `DELETE` | `/api/history/{id}` | Token + PIN + RW | 删除单条历史记录 |
 | `GET` | `/api/peers` | Token + PIN | 获取局域网 mDNS/UDP 发现的其他 QDrop 节点 |
 | `POST` | `/api/peers/send` | Token + PIN + RW | 将指定房间条目转发给局域网其他 QDrop 节点 |
-| `GET` | `/api/dev/devices` | Token + PIN | 探测当前主机连接的 Android (`adb`) 与 HarmonyOS (`hdc`) 设备 |
-| `POST` | `/api/dev/install` | Token + PIN + RW | 向指定 `adb`/`hdc` 设备推装 `.apk` / `.hap` / `.hsp` |
-| `GET` | `/api/dev/watchers` | Token + PIN | 获取 DevDrop 构建产物监听目录列表 |
-| `POST` | `/api/dev/watchers` | Token + PIN + RW | 新增 DevDrop 构建产物监听目录 |
-| `DELETE` | `/api/dev/watchers/{id}` | Token + PIN + RW | 移除监听目录 |
-| `PATCH` | `/api/dev/watchers/{id}` | Token + PIN + RW | 启用/停用监听目录或更新过滤规则 |
 | `GET` | `/ws` | Query Token | WebSocket 实时双向通道 |
 | `GET` | `/*` | 公开 | 静态 PWA 资源（`crates/qdrop-core/web-dist`），未知路径回落 `index.html` |
+
+> **精简说明**：原 DevDrop 相关 HTTP 路由（`/api/dev/devices`、`/api/dev/install`、`/api/dev/watchers*`）已移除，不再对外提供。
 
 ### 2.1 关键接口详情
 
@@ -79,7 +75,7 @@ Response `200`:
 {
   "ok": true,
   "name": "QDrop",
-  "version": "2.0.0",
+  "version": "1.0.1",
   "uptimeSecs": 128
 }
 ```
@@ -158,14 +154,6 @@ Response `201`: `RoomItem`
   ```
 - 若 `baseVersion < current.version`，返回 `409 Conflict` 并附带最新 `CollabDocState`；若相等则 `version + 1` 并广播 `collabUpdated`。
 
-#### `GET /api/dev/*`
-- `GET /api/dev/devices` → `AdbHdcDevice[]`
-- `POST /api/dev/install` Request (`DevInstallRequest`): `{ "deviceId": "...", "itemId": null, "filePath": "F:/build/app.apk", "kind": "adb" }` → `InstallResult`
-- `GET /api/dev/watchers` → `WatchedFolder[]`
-- `POST /api/dev/watchers` Request (`AddWatcherRequest`): `{ "path": "...", "label": "Android Debug", "patterns": ["*.apk", "*.hap", "*.hsp"], "autoPush": true }` → `WatchedFolder`
-- `PATCH /api/dev/watchers/{id}` Request (`ToggleWatcherRequest`): `{ "enabled": false }` → `WatchedFolder`
-- `DELETE /api/dev/watchers/{id}` → `{ "ok": true }`
-
 ---
 
 ## 3. WebSocket 实时双向协议
@@ -189,10 +177,10 @@ Rust 侧使用：
 | `type` | `payload` 类型 | 触发时机 |
 | :--- | :--- | :--- |
 | `roomSnapshot` | `{ items: RoomItem[], collab: CollabDocState, clients: ConnectedClient[], security: RoomSecurityConfig, peers: PeerDevice[], serverTime: number }` | 建连成功首帧、客户端发送 `requestSnapshot` 后 |
-| `itemAdded` | `RoomItem` | 新增文件/文本/粘贴板/DevDrop 自动推入条目 |
+| `itemAdded` | `RoomItem` | 新增文件/文本/粘贴板条目 |
 | `itemRemoved` | `{ id: string, reason: string }` | 条目被删除、过期或单次下载自毁 |
 | `roomCleared` | `{ keepCollab: boolean }` | 房间被清空 |
-| `transferProgress` | `TransferProgressEvent` | 流式上传/下载/推装进度更新（节流广播） |
+| `transferProgress` | `TransferProgressEvent` | 流式上传/下载进度更新（节流广播） |
 | `collabUpdated` | `CollabDocState` | 协作文档更新成功 |
 | `clientsUpdated` | `ConnectedClient[]` | 客户端上线、下线或改名 |
 | `peerDiscovered` | `PeerDevice` | 局域网发现新节点或节点心跳更新 |
@@ -218,7 +206,7 @@ Rust 侧使用：
 > 桌面端主窗口（`main`）与悬浮胶囊窗口（`shelf`，路由 `#/shelf`）共用以下 IPC 契约。  
 > 所有命令返回 `Result<T, String>`（前端 `invoke()` 失败时收到可读中文错误字符串）。
 
-### 4.1 Commands 完整清单（27 个）
+### 4.1 Commands 清单（21 个核心命令）
 
 | # | Command 名称 | JS `invoke` 参数（camelCase） | 返回值类型 | 说明 |
 | :-: | :--- | :--- | :--- | :--- |
@@ -229,7 +217,7 @@ Rust 侧使用：
 | 5 | `clear_room` | `{ keepCollab?: boolean }` | `void` | 清空当前房间 |
 | 6 | `update_security` | `{ config: RoomSecurityConfig }` | `RoomSecurityConfig` | 更新房间安全配置（Token/PIN/只读/TTL） |
 | 7 | `switch_network` | `{ interfaceName: string }` | `AppStateSnapshot` | 切换绑定的局域网网卡并更新访问地址/二维码 |
-| 8 | `update_settings` | `{ settings: AppSettings }` | `AppSettings` | 保存应用偏好设置（下载目录、主题、快捷键、Dev 模式等） |
+| 8 | `update_settings` | `{ settings: AppSettings }` | `AppSettings` | 保存应用偏好设置（下载目录、主题、快捷键等） |
 | 9 | `push_clipboard_to_room` | `{}` | `RoomItem` | 读取系统剪贴板（文本或文件）一键推送到房间 |
 | 10 | `copy_text_to_clipboard` | `{ text: string }` | `void` | 写入系统剪贴板 |
 | 11 | `get_history` | `{ limit?: number, offset?: number, query?: string }` | `HistoryRecord[]` | 查询持久化传输历史 |
@@ -243,12 +231,11 @@ Rust 侧使用：
 | 19 | `show_main_window` | `{}` | `void` | 显示并聚焦桌面主窗口 |
 | 20 | `list_peers` | `{}` | `PeerDevice[]` | 获取局域网发现的 QDrop 节点列表 |
 | 21 | `send_to_peer` | `{ peerId: string, itemIds: string[] }` | `TransferProgressEvent[]` | 向指定局域网节点发送条目 |
-| 22 | `dev_list_devices` | `{}` | `AdbHdcDevice[]` | 探测连接的 `adb` / `hdc` 真机与模拟器 |
-| 23 | `dev_install_package` | `{ deviceId: string, kind: "adb" \| "hdc", filePath: string, itemId?: string }` | `InstallResult` | 一键推装 `.apk` / `.hap` / `.hsp` |
-| 24 | `dev_list_watchers` | `{}` | `WatchedFolder[]` | 获取 DevDrop 目录监听器列表 |
-| 25 | `dev_add_watcher` | `{ req: AddWatcherRequest }` | `WatchedFolder` | 新增 DevDrop 构建目录监听 |
-| 26 | `dev_remove_watcher` | `{ id: string }` | `void` | 移除监听目录 |
-| 27 | `dev_toggle_watcher` | `{ id: string, enabled: boolean }` | `WatchedFolder` | 切换监听器启停状态 |
+
+> **已精简移除的 DevDrop 契约**：  
+> - IPC 命令：`dev_list_devices`、`dev_install_package`、`dev_list_watchers`、`dev_add_watcher`、`dev_remove_watcher`、`dev_toggle_watcher`（及对应 `TAURI_COMMANDS.DEV_*` 常量）。  
+> - 字段与类型：`AppStateSnapshot.watchers`、`AppSettings.devMode`、`FileMeta.packageMeta`、`PackageMeta`、`PackageKind`、`DevToolKind`、`AdbHdcDevice`、`DevInstallRequest`、`InstallResult`、`WatchedFolder`、`AddWatcherRequest`（历史 `settings.json` 中的未知字段 `devMode` 由 `serde` 自动忽略，保持向后兼容）。  
+> - 保留 `ItemKind::Package`（`'package'`），仅用于按文件扩展名（`.apk` / `.hap` / `.hsp` / `.app` / `.ipa` / `.msi` / `.exe` / `.dmg` 等）展示简洁安装包图标与徽标，不再解析包内部元数据。
 
 ### 4.2 Tauri Events 清单（Rust → 主窗 / 悬浮胶囊）
 
@@ -257,5 +244,5 @@ Rust 侧使用：
 | `qdrop://state-changed` | `AppStateSnapshot` | 状态快照变化（网卡/安全/设置/服务地址/房间变更后推送） |
 | `qdrop://ws-event` | `WsServerEvent` | 实时透传房间增量事件，供 UI 局部丝滑刷新 |
 | `qdrop://shelf-state` | `ShelfState` | 同步悬浮胶囊可见态、展开态与当前角标计数 |
-| `qdrop://toast` | `ToastEvent` | 统一跨窗口轻提示（如剪贴板已推送、新设备连接、推装成功） |
+| `qdrop://toast` | `ToastEvent` | 统一跨窗口轻提示（如剪贴板已推送、新设备连接） |
 | `qdrop://hotkey-triggered` | `{ action: string }` | 全局快捷键触发通知 |

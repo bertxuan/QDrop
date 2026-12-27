@@ -20,16 +20,12 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  AdbHdcDevice,
-  AddWatcherRequest,
   AppSettings,
   AppStateSnapshot,
   HistoryRecord,
-  InstallResult,
   RoomItem,
   RoomSecurityConfig,
   ToastLevel,
-  WatchedFolder,
 } from '@qdrop/shared-types';
 import {
   addLocalFiles,
@@ -37,12 +33,6 @@ import {
   clearHistory,
   clearRoom,
   copyTextToClipboard,
-  devAddWatcher,
-  devInstallPackage,
-  devListDevices,
-  devListWatchers,
-  devRemoveWatcher,
-  devToggleWatcher,
   exportRoomZip,
   getHistory,
   hideWindow,
@@ -237,20 +227,15 @@ export function MainWindow({
   onDismissToast,
 }: MainWindowProps) {
   const [activeTab, setActiveTab] = useState<MainTab>('room');
-  const [toolsSubTab, setToolsSubTab] = useState<ToolsSubTab>('devdrop');
+  const [toolsSubTab, setToolsSubTab] = useState<ToolsSubTab>('history');
   const [qrOpen, setQrOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
   const [lightboxFailed, setLightboxFailed] = useState(false);
 
-  const [devices, setDevices] = useState<AdbHdcDevice[]>([]);
-  const [watchers, setWatchers] = useState<WatchedFolder[]>(state.watchers);
   const [history, setHistory] = useState<HistoryRecord[]>([]);
-  const [installLog, setInstallLog] = useState<string[]>([]);
-  const [installing, setInstalling] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
-  const [preselectInstallId, setPreselectInstallId] = useState<string | null>(null);
   const [auroraActive, setAuroraActive] = useState(false);
   const [auroraBanner, setAuroraBanner] = useState<{ id: number; text: string } | null>(null);
   const [bottomCatchActive, setBottomCatchActive] = useState(false);
@@ -292,10 +277,6 @@ export function MainWindow({
   const auroraBannerTimerRef = useRef<number | null>(null);
   const bottomCatchTimerRef = useRef<number | null>(null);
   const remoteItemTimersRef = useRef<number[]>([]);
-
-  useEffect(() => {
-    setWatchers(state.watchers);
-  }, [state.watchers]);
 
   /* 卸载时统一清理动效定时器 */
   useEffect(() => {
@@ -409,15 +390,6 @@ export function MainWindow({
       .catch(() => {});
   }, []);
 
-  const refreshDevices = useCallback(async () => {
-    try {
-      const list = await devListDevices();
-      setDevices(list);
-    } catch (err) {
-      onToast('error', '探测真机失败', String(err));
-    }
-  }, [onToast]);
-
   const refreshHistory = useCallback(
     async (query?: string) => {
       const effectiveQuery =
@@ -439,20 +411,9 @@ export function MainWindow({
     [onToast],
   );
 
-  const refreshWatchers = useCallback(async () => {
-    try {
-      const list = await devListWatchers();
-      setWatchers(list);
-    } catch {
-      // 静默忽略
-    }
-  }, []);
-
   useEffect(() => {
-    void refreshDevices();
     void refreshHistory();
-    void refreshWatchers();
-  }, [refreshDevices, refreshHistory, refreshWatchers]);
+  }, [refreshHistory]);
 
   /* 停留在历史记录子页时，收到新 itemAdded 自动节流刷新历史 */
   useEffect(() => {
@@ -621,21 +582,6 @@ export function MainWindow({
     }
   };
 
-  const handleToggleDevMode = async () => {
-    const nextVal = !state.settings.devMode;
-    try {
-      const updated = await updateSettings({ ...state.settings, devMode: nextVal });
-      onStateChange({ ...state, settings: updated });
-      onToast(
-        'info',
-        nextVal ? 'DevDrop 已开启' : 'DevDrop 已关闭',
-        nextVal ? '已就绪 adb / hdc 真机推装与构建监听' : undefined,
-      );
-    } catch (err) {
-      onToast('error', '更新设置失败', String(err));
-    }
-  };
-
   const handleToggleShelf = async () => {
     try {
       const visible = await toggleShelf();
@@ -741,82 +687,6 @@ export function MainWindow({
       onToast('success', '安全设置已更新');
     } catch (err) {
       onToast('error', '更新安全设置失败', String(err));
-    }
-  };
-
-  const handleInstallPackage = async (
-    device: AdbHdcDevice,
-    filePath: string,
-    itemId?: string,
-  ): Promise<InstallResult | null> => {
-    setInstalling(true);
-    const fileName = filePath.split(/[/\\]/).pop() || filePath;
-    setInstallLog((prev) => [
-      ...prev,
-      `> 开始通过 ${device.kind} 推装 ${fileName} → ${device.name}`,
-    ]);
-    try {
-      const res = await devInstallPackage(device.id, device.kind, filePath, itemId);
-      const lines = [
-        res.stdout?.trim(),
-        res.stderr?.trim(),
-        res.ok
-          ? `✓ 推装成功 (${res.durationMs} ms)`
-          : `✗ 推装失败: ${res.error || '未知错误'}`,
-      ].filter(Boolean) as string[];
-      setInstallLog((prev) => [...prev, ...lines]);
-      onToast(
-        res.ok ? 'success' : 'error',
-        res.ok ? '安装包推装成功' : '安装包推装失败',
-        `${device.name} · ${fileName}`,
-      );
-      void refreshHistory();
-      return res;
-    } catch (err) {
-      setInstallLog((prev) => [...prev, `✗ 异常: ${String(err)}`]);
-      onToast('error', '推装执行失败', String(err));
-      return null;
-    } finally {
-      setInstalling(false);
-    }
-  };
-
-  const handleQuickInstall = useCallback(
-    (item: RoomItem) => {
-      setPreselectInstallId(item.id);
-      setActiveTab('tools');
-      setToolsSubTab('devdrop');
-      void refreshDevices();
-    },
-    [refreshDevices],
-  );
-
-  const handleAddWatcher = async (req: AddWatcherRequest) => {
-    try {
-      const created = await devAddWatcher(req);
-      setWatchers((prev) => [created, ...prev]);
-      onToast('success', '已添加构建监听目录', created.label);
-    } catch (err) {
-      onToast('error', '添加监听失败', String(err));
-    }
-  };
-
-  const handleToggleWatcher = async (id: string, enabled: boolean) => {
-    try {
-      const updated = await devToggleWatcher(id, enabled);
-      setWatchers((prev) => prev.map((w) => (w.id === id ? updated : w)));
-    } catch (err) {
-      onToast('error', '切换监听状态失败', String(err));
-    }
-  };
-
-  const handleRemoveWatcher = async (id: string) => {
-    try {
-      await devRemoveWatcher(id);
-      setWatchers((prev) => prev.filter((w) => w.id !== id));
-      onToast('info', '已移除监听目录');
-    } catch (err) {
-      onToast('error', '移除监听失败', String(err));
     }
   };
 
@@ -945,12 +815,10 @@ export function MainWindow({
 
         {/* 无边框自绘标题栏 */}
         <TitleBar
-          devMode={state.settings.devMode}
           shelfVisible={state.shelf.visible}
           effectiveTheme={effectiveTheme}
           pinned={pinned}
           serverRunning={state.serverRunning}
-          onToggleDevMode={() => void handleToggleDevMode()}
           onToggleShelf={() => void handleToggleShelf()}
           onToggleTheme={() => void handleToggleTheme()}
           onTogglePin={() => void handleTogglePin()}
@@ -1005,7 +873,6 @@ export function MainWindow({
               token={state.security.token}
               tokenEnabled={state.security.tokenEnabled}
               hostPinSession={state.hostPinSession}
-              devMode={state.settings.devMode}
               recentRemoteIds={recentRemoteIds}
               exportingZip={exportingZip}
               onSendText={async (text) => {
@@ -1063,7 +930,6 @@ export function MainWindow({
               }}
               onExportZip={handleExportZip}
               onPreviewImage={handlePreviewImage}
-              onQuickInstall={handleQuickInstall}
             />
           )}
 
@@ -1149,31 +1015,11 @@ export function MainWindow({
                   onSubTabChange={(sub) => {
                     setToolsSubTab(sub);
                     if (sub === 'history') void refreshHistory(historyQueryRef.current);
-                    if (sub === 'devdrop') {
-                      void refreshDevices();
-                      void refreshWatchers();
-                    }
                   }}
-                  items={state.items}
-                  devices={devices}
-                  watchers={watchers}
                   history={history}
                   settings={state.settings}
                   shelfEdge={shelfEdge}
                   autoCopyClipboard={autoCopyClipboard}
-                  preselectedInstallItemId={preselectInstallId}
-                  installLog={installLog}
-                  installing={installing}
-                  onRefreshDevices={refreshDevices}
-                  onInstallPackage={handleInstallPackage}
-                  onClearInstallLog={() => setInstallLog([])}
-                  onPickLocalPackage={async () => {
-                    const paths = await pickFiles(false);
-                    return paths[0] ?? null;
-                  }}
-                  onAddWatcher={handleAddWatcher}
-                  onToggleWatcher={handleToggleWatcher}
-                  onRemoveWatcher={handleRemoveWatcher}
                   onPickFolder={pickFolder}
                   initialHistoryQuery={historyQueryRef.current}
                   onQueryHistory={refreshHistory}
@@ -1220,7 +1066,7 @@ export function MainWindow({
               className="mt-1 text-[12px]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              支持多文件、图片与 .apk / .hap 安装包
+              支持多文件、图片、文档与压缩包
             </p>
           </div>
         )}

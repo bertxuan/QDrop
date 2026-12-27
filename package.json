@@ -1,7 +1,7 @@
 {
   "name": "qdrop-next",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "QDrop 2.0 monorepo (Rust + Tauri v2 + React 19 + Tailwind v4)",
   "packageManager": "pnpm@12.15.0",
   "scripts": {
