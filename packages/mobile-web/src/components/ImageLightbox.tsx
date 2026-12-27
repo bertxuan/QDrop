@@ -1,0 +1,1219 @@
+import type { RoomItem } from '@qdrop/shared-types';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  RotateCw,
+  Share2,
+  X,
+} from 'lucide-react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { getDownloadUrl, getPreviewUrl, getThumbnailUrl } from '../lib/api';
+import { formatBytes, triggerHaptic } from '../lib/format';
+
+interface ImageLightboxProps {
+  images: RoomItem[];
+  activeIndex: number | null;
+  onChangeIndex: (index: number) => void;
+  onClose: () => void;
+}
+
+interface ViewState {
+  scale: number;
+  tx: number;
+  ty: number;
+  rotation: number;
+}
+
+interface VelocitySample {
+  x: number;
+  y: number;
+  t: number;
+}
+
+type GestureAxis = 'none' | 'pan' | 'swipe-x' | 'dismiss-y' | 'pinch';
+
+interface ActiveGesture {
+  axis: GestureAxis;
+  startX: number;
+  startY: number;
+  startTx: number;
+  startTy: number;
+  startScale: number;
+  pinchStartDist: number;
+  pinchStartMidX: number;
+  pinchStartMidY: number;
+  pinchStartScale: number;
+  pinchStartTx: number;
+  pinchStartTy: number;
+  moved: boolean;
+  maxMoveDist: number;
+  hadMultiTouch: boolean;
+  samples: VelocitySample[];
+}
+
+const SPRING_TRANSITION = 'transform 280ms cubic-bezier(0.22, 1, 0.36, 1)';
+const BACKDROP_TRANSITION = 'opacity 280ms cubic-bezier(0.22, 1, 0.36, 1)';
+const DOUBLE_TAP_WINDOW_MS = 280;
+const DOUBLE_TAP_MAX_DIST_PX = 24;
+const DOUBLE_TAP_TARGET_SCALE = 2.5;
+const PINCH_MIN_SCALE = 0.72;
+const PINCH_MAX_SCALE = 4.5;
+const PINCH_SNAP_MAX_SCALE = 4;
+const ZOOM_THRESHOLD = 1.02;
+const RUBBER_BAND_FACTOR = 0.28;
+const SWIPE_SWITCH_DISTANCE_PX = 64;
+const SWIPE_SWITCH_VELOCITY = 0.42;
+const DISMISS_DISTANCE_PX = 95;
+const DISMISS_VELOCITY = 0.55;
+const DISMISS_SHRINK_RANGE_PX = 260;
+const DISMISS_MIN_SCALE = 0.78;
+const INERTIA_PROJECTION_MS = 160;
+const VELOCITY_WINDOW_MS = 100;
+const FILMSTRIP_RADIUS = 12;
+const PRELOAD_DEBOUNCE_MS = 140;
+const PRELOAD_MAX_BYTES = 15 * 1024 * 1024;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function applyRubberBand(value: number, min: number, max: number, factor: number = RUBBER_BAND_FACTOR): number {
+  if (value < min) return min + (value - min) * factor;
+  if (value > max) return max + (value - max) * factor;
+  return value;
+}
+
+function isSwappedRotation(rotation: number): boolean {
+  return ((rotation % 180) + 180) % 180 === 90;
+}
+
+function computeFitMetrics(
+  naturalW: number,
+  naturalH: number,
+  viewportW: number,
+  viewportH: number,
+  rotation: number,
+): { fitW: number; fitH: number; imgBoxW: number; imgBoxH: number } {
+  const safeVw = Math.max(1, viewportW);
+  const safeVh = Math.max(1, viewportH);
+  const swapped = isSwappedRotation(rotation);
+
+  if (naturalW <= 0 || naturalH <= 0) {
+    return {
+      fitW: safeVw,
+      fitH: safeVh,
+      imgBoxW: swapped ? safeVh : safeVw,
+      imgBoxH: swapped ? safeVw : safeVh,
+    };
+  }
+
+  const effW = swapped ? naturalH : naturalW;
+  const effH = swapped ? naturalW : naturalH;
+  const ratio = Math.min(safeVw / effW, safeVh / effH);
+  const fitW = effW * ratio;
+  const fitH = effH * ratio;
+
+  return {
+    fitW,
+    fitH,
+    imgBoxW: swapped ? fitH : fitW,
+    imgBoxH: swapped ? fitW : fitH,
+  };
+}
+
+function computePanBounds(
+  fitW: number,
+  fitH: number,
+  viewportW: number,
+  viewportH: number,
+  scale: number,
+): { maxTx: number; maxTy: number } {
+  return {
+    maxTx: Math.max(0, (fitW * scale - viewportW) / 2),
+    maxTy: Math.max(0, (fitH * scale - viewportH) / 2),
+  };
+}
+
+function computeVelocity(samples: VelocitySample[]): { vx: number; vy: number } {
+  if (samples.length < 2) return { vx: 0, vy: 0 };
+  const last = samples[samples.length - 1];
+  const cutoff = last.t - VELOCITY_WINDOW_MS;
+  let first = samples[0];
+  for (let i = samples.length - 2; i >= 0; i -= 1) {
+    first = samples[i];
+    if (first.t <= cutoff) break;
+  }
+  const dt = last.t - first.t;
+  if (dt <= 0) return { vx: 0, vy: 0 };
+  return {
+    vx: (last.x - first.x) / dt,
+    vy: (last.y - first.y) / dt,
+  };
+}
+
+interface FilmstripThumbProps {
+  item: RoomItem;
+  index: number;
+  active: boolean;
+  onSelectIndex: (index: number) => void;
+}
+
+const FilmstripThumb = memo(function FilmstripThumb({
+  item,
+  index,
+  active,
+  onSelectIndex,
+}: FilmstripThumbProps) {
+  const [fallback, setFallback] = useState(false);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (active && btnRef.current) {
+      btnRef.current.scrollIntoView({
+        behavior: 'smooth',
+        inline: 'center',
+        block: 'nearest',
+      });
+    }
+  }, [active]);
+
+  const src = fallback ? getPreviewUrl(item) : getThumbnailUrl(item, 140);
+
+  return (
+    <button
+      ref={btnRef}
+      type="button"
+      onClick={() => {
+        triggerHaptic(6);
+        onSelectIndex(index);
+      }}
+      aria-label={`切换到 ${item.fileMeta?.fileName || '图片'}`}
+      aria-current={active ? 'true' : undefined}
+      className={`relative h-11 w-11 shrink-0 overflow-hidden rounded-[10px] transition-all duration-200 ${
+        active
+          ? 'scale-105 opacity-100 ring-2 ring-[#00E5D4] shadow-[0_0_12px_rgba(0,229,212,0.45)]'
+          : 'opacity-55 hover:opacity-85'
+      }`}
+    >
+      <img
+        src={src}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        draggable={false}
+        onError={() => setFallback(true)}
+        className="h-full w-full object-cover"
+      />
+    </button>
+  );
+});
+
+export function ImageLightbox({
+  images,
+  activeIndex,
+  onChangeIndex,
+  onClose,
+}: ImageLightboxProps) {
+  const isOpen =
+    activeIndex !== null &&
+    images.length > 0 &&
+    activeIndex >= 0 &&
+    activeIndex < images.length;
+  const current = isOpen ? images[activeIndex] : null;
+  const canPrev = isOpen && activeIndex > 0;
+  const canNext = isOpen && activeIndex < images.length - 1;
+
+  const canNativeShare =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  // DOM 引用
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  // 高频手势状态（直接写 DOM transform，保证 60/120fps 零卡顿）
+  const viewRef = useRef<ViewState>({ scale: 1, tx: 0, ty: 0, rotation: 0 });
+  const stageSizeRef = useRef<{ vw: number; vh: number }>({ vw: 390, vh: 844 });
+  const naturalRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const gestureRef = useRef<ActiveGesture | null>(null);
+  const lastTapRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const singleTapTimerRef = useRef<number | null>(null);
+  const switchIndexRef = useRef(onChangeIndex);
+  const closeRef = useRef(onClose);
+  const activeIndexRef = useRef(activeIndex);
+  const imagesLenRef = useRef(images.length);
+  const sharingRef = useRef(false);
+
+  switchIndexRef.current = onChangeIndex;
+  closeRef.current = onClose;
+  activeIndexRef.current = activeIndex;
+  imagesLenRef.current = images.length;
+
+  // React 状态（仅在布局尺寸变化、倍率显示变化、工具栏显隐或分享状态变化时更新）
+  const [stageSize, setStageSize] = useState<{ vw: number; vh: number }>({ vw: 390, vh: 844 });
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [rotationState, setRotationState] = useState(0);
+  const [displayScale, setDisplayScale] = useState(1);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [sharing, setSharing] = useState(false);
+
+  const clearSingleTapTimer = useCallback(() => {
+    if (singleTapTimerRef.current !== null) {
+      window.clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = null;
+    }
+  }, []);
+
+  const syncDomTransform = useCallback(
+    (state: ViewState, animate: boolean, backdropOpacity: number = 1, animateRotationBox: boolean = false) => {
+      const img = imgRef.current;
+      if (img) {
+        if (animate && animateRotationBox) {
+          img.style.transition = `${SPRING_TRANSITION}, width 280ms cubic-bezier(0.22, 1, 0.36, 1), height 280ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        } else {
+          img.style.transition = animate ? SPRING_TRANSITION : 'none';
+        }
+        img.style.transform = `translate3d(${state.tx.toFixed(2)}px, ${state.ty.toFixed(2)}px, 0) scale(${state.scale.toFixed(4)}) rotate(${state.rotation}deg)`;
+      }
+      const backdrop = backdropRef.current;
+      if (backdrop) {
+        backdrop.style.transition = animate ? BACKDROP_TRANSITION : 'none';
+        backdrop.style.opacity = String(clamp(backdropOpacity, 0, 1));
+      }
+    },
+    [],
+  );
+
+  const commitView = useCallback(
+    (next: ViewState, animate: boolean, backdropOpacity: number = 1, animateRotationBox: boolean = false) => {
+      viewRef.current = next;
+      syncDomTransform(next, animate, backdropOpacity, animateRotationBox);
+      setDisplayScale((prev) => {
+        if (Math.abs(next.scale - 1) <= 0.02 && prev !== 1) return 1;
+        if (Math.abs(next.scale - prev) >= 0.02) return next.scale;
+        return prev;
+      });
+    },
+    [syncDomTransform],
+  );
+
+  const getCurrentFit = useCallback((rotationOverride?: number) => {
+    const rot = rotationOverride !== undefined ? rotationOverride : viewRef.current.rotation;
+    return computeFitMetrics(
+      naturalRef.current.w,
+      naturalRef.current.h,
+      stageSizeRef.current.vw,
+      stageSizeRef.current.vh,
+      rot,
+    );
+  }, []);
+
+  const getStageCenter = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage) {
+      return { cx: window.innerWidth / 2, cy: window.innerHeight / 2 };
+    }
+    const rect = stage.getBoundingClientRect();
+    return { cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
+  }, []);
+
+  // 打开/切图时复位视图并预填尺寸元数据
+  useEffect(() => {
+    if (!isOpen || !current) return;
+    clearSingleTapTimer();
+    lastTapRef.current = null;
+    pointersRef.current.clear();
+    gestureRef.current = null;
+
+    const metaW = current.fileMeta?.width ?? 0;
+    const metaH = current.fileMeta?.height ?? 0;
+    naturalRef.current = { w: metaW, h: metaH };
+    setNaturalSize({ w: metaW, h: metaH });
+    setRotationState(0);
+    setDisplayScale(1);
+    viewRef.current = { scale: 1, tx: 0, ty: 0, rotation: 0 };
+    syncDomTransform(viewRef.current, false, 1);
+  }, [activeIndex, isOpen, current?.id, clearSingleTapTimer, syncDomTransform]);
+
+  // 每次重新打开灯箱时恢复工具栏可见
+  useEffect(() => {
+    if (isOpen) {
+      setChromeVisible(true);
+    }
+  }, [isOpen]);
+
+  // 邻图原图预加载（停稳 140ms 后仅预加载 ±1 张且体积 <= 15 MB）
+  useEffect(() => {
+    if (!isOpen || activeIndex === null) return;
+    const prevTarget = activeIndex > 0 ? images[activeIndex - 1] : null;
+    const nextTarget = activeIndex < images.length - 1 ? images[activeIndex + 1] : null;
+    if (!prevTarget && !nextTarget) return;
+
+    const timer = window.setTimeout(() => {
+      const targets: RoomItem[] = [];
+      if (prevTarget) targets.push(prevTarget);
+      if (nextTarget) targets.push(nextTarget);
+      for (const target of targets) {
+        const sizeBytes = target.fileMeta?.sizeBytes ?? 0;
+        if (sizeBytes > PRELOAD_MAX_BYTES) continue;
+        const loader = new Image();
+        loader.src = getPreviewUrl(target);
+      }
+    }, PRELOAD_DEBOUNCE_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, activeIndex, images]);
+
+  // 监听舞台容器尺寸
+  useEffect(() => {
+    if (!isOpen) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const updateSize = () => {
+      const rect = stage.getBoundingClientRect();
+      const vw = Math.max(1, Math.round(rect.width));
+      const vh = Math.max(1, Math.round(rect.height));
+      stageSizeRef.current = { vw, vh };
+      setStageSize((prev) => (prev.vw === vw && prev.vh === vh ? prev : { vw, vh }));
+
+      // 窗口尺寸变化后把当前偏移重新吸附在精确边界内
+      const v = viewRef.current;
+      const fit = computeFitMetrics(naturalRef.current.w, naturalRef.current.h, vw, vh, v.rotation);
+      const bounds = computePanBounds(fit.fitW, fit.fitH, vw, vh, v.scale);
+      const clampedTx = v.scale <= ZOOM_THRESHOLD ? 0 : clamp(v.tx, -bounds.maxTx, bounds.maxTx);
+      const clampedTy = v.scale <= ZOOM_THRESHOLD ? 0 : clamp(v.ty, -bounds.maxTy, bounds.maxTy);
+      if (clampedTx !== v.tx || clampedTy !== v.ty) {
+        viewRef.current = { scale: v.scale, tx: clampedTx, ty: clampedTy, rotation: v.rotation };
+        syncDomTransform(viewRef.current, false, 1);
+      }
+    };
+
+    updateSize();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateSize);
+      ro.observe(stage);
+    }
+    window.addEventListener('resize', updateSize);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateSize);
+    };
+  }, [isOpen, syncDomTransform]);
+
+  // 旋转 90° 顺时针
+  const handleRotate = useCallback(() => {
+    triggerHaptic(8);
+    const nextRot = viewRef.current.rotation + 90;
+    setRotationState(nextRot);
+    commitView({ scale: 1, tx: 0, ty: 0, rotation: nextRot }, true, 1, true);
+  }, [commitView]);
+
+  // 一键复位 1×
+  const handleResetZoom = useCallback(() => {
+    triggerHaptic(8);
+    commitView({ scale: 1, tx: 0, ty: 0, rotation: viewRef.current.rotation }, true, 1);
+  }, [commitView]);
+
+  // 双击围绕点击点精准锚点缩放
+  const handleDoubleTapAt = useCallback(
+    (clientX: number, clientY: number) => {
+      const v = viewRef.current;
+      if (v.scale > 1.05) {
+        triggerHaptic(8);
+        commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, true, 1);
+        return;
+      }
+
+      const { cx, cy } = getStageCenter();
+      const px = clientX - cx;
+      const py = clientY - cy;
+      const targetScale = DOUBLE_TAP_TARGET_SCALE;
+      const ratio = targetScale / v.scale;
+      const fit = getCurrentFit();
+      const bounds = computePanBounds(
+        fit.fitW,
+        fit.fitH,
+        stageSizeRef.current.vw,
+        stageSizeRef.current.vh,
+        targetScale,
+      );
+      const tx = clamp(px - (px - v.tx) * ratio, -bounds.maxTx, bounds.maxTx);
+      const ty = clamp(py - (py - v.ty) * ratio, -bounds.maxTy, bounds.maxTy);
+
+      triggerHaptic(10);
+      commitView({ scale: targetScale, tx, ty, rotation: v.rotation }, true, 1);
+    },
+    [commitView, getCurrentFit, getStageCenter],
+  );
+
+  // 桌面滚轮以光标为锚点无级缩放
+  useEffect(() => {
+    if (!isOpen) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const v = viewRef.current;
+      const factor = Math.exp(-clamp(e.deltaY, -120, 120) * 0.0028);
+      const nextScale = clamp(v.scale * factor, 1, PINCH_SNAP_MAX_SCALE);
+
+      if (nextScale <= 1.005) {
+        commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, false, 1);
+        return;
+      }
+
+      const { cx, cy } = getStageCenter();
+      const px = e.clientX - cx;
+      const py = e.clientY - cy;
+      const ratio = nextScale / v.scale;
+      const fit = getCurrentFit();
+      const bounds = computePanBounds(
+        fit.fitW,
+        fit.fitH,
+        stageSizeRef.current.vw,
+        stageSizeRef.current.vh,
+        nextScale,
+      );
+      const tx = clamp(px - (px - v.tx) * ratio, -bounds.maxTx, bounds.maxTx);
+      const ty = clamp(py - (py - v.ty) * ratio, -bounds.maxTy, bounds.maxTy);
+
+      commitView({ scale: nextScale, tx, ty, rotation: v.rotation }, false, 1);
+    };
+
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
+  }, [isOpen, commitView, getCurrentFit, getStageCenter]);
+
+  // 锁定页面滚动 + 键盘快捷键
+  useEffect(() => {
+    if (!isOpen || activeIndex === null) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        closeRef.current();
+      } else if (event.key === 'ArrowLeft' && activeIndex > 0) {
+        switchIndexRef.current(activeIndex - 1);
+      } else if (event.key === 'ArrowRight' && activeIndex < images.length - 1) {
+        switchIndexRef.current(activeIndex + 1);
+      } else if (event.key === 'r' || event.key === 'R') {
+        handleRotate();
+      } else if (event.key === '0') {
+        handleResetZoom();
+      } else if (event.key === '+' || event.key === '=') {
+        const v = viewRef.current;
+        const nextScale = clamp(v.scale * 1.25, 1, PINCH_SNAP_MAX_SCALE);
+        const fit = getCurrentFit();
+        const bounds = computePanBounds(
+          fit.fitW,
+          fit.fitH,
+          stageSizeRef.current.vw,
+          stageSizeRef.current.vh,
+          nextScale,
+        );
+        commitView(
+          {
+            scale: nextScale,
+            tx: clamp(v.tx * (nextScale / v.scale), -bounds.maxTx, bounds.maxTx),
+            ty: clamp(v.ty * (nextScale / v.scale), -bounds.maxTy, bounds.maxTy),
+            rotation: v.rotation,
+          },
+          true,
+          1,
+        );
+      } else if (event.key === '-') {
+        const v = viewRef.current;
+        const nextScale = clamp(v.scale / 1.25, 1, PINCH_SNAP_MAX_SCALE);
+        if (nextScale <= 1.02) {
+          handleResetZoom();
+        } else {
+          const fit = getCurrentFit();
+          const bounds = computePanBounds(
+            fit.fitW,
+            fit.fitH,
+            stageSizeRef.current.vw,
+            stageSizeRef.current.vh,
+            nextScale,
+          );
+          commitView(
+            {
+              scale: nextScale,
+              tx: clamp(v.tx * (nextScale / v.scale), -bounds.maxTx, bounds.maxTx),
+              ty: clamp(v.ty * (nextScale / v.scale), -bounds.maxTy, bounds.maxTy),
+              rotation: v.rotation,
+            },
+            true,
+            1,
+          );
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+      clearSingleTapTimer();
+    };
+  }, [
+    isOpen,
+    activeIndex,
+    images.length,
+    handleRotate,
+    handleResetZoom,
+    getCurrentFit,
+    commitView,
+    clearSingleTapTimer,
+  ]);
+
+  // 指针手势引擎：双指捏合 / 双击锚点 / 放大拖动惯性 / 左右滑页切图 / 下滑缩小退出 / 单击沉浸
+  const beginPinchFromPointers = (nowTs: number) => {
+    const pts = Array.from(pointersRef.current.values());
+    if (pts.length < 2) return;
+    const p1 = pts[0];
+    const p2 = pts[1];
+    const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+    const midX = (p1.x + p2.x) / 2;
+    const midY = (p1.y + p2.y) / 2;
+    const v = viewRef.current;
+
+    clearSingleTapTimer();
+    lastTapRef.current = null;
+
+    gestureRef.current = {
+      axis: 'pinch',
+      startX: midX,
+      startY: midY,
+      startTx: v.tx,
+      startTy: v.ty,
+      startScale: v.scale,
+      pinchStartDist: dist,
+      pinchStartMidX: midX,
+      pinchStartMidY: midY,
+      pinchStartScale: v.scale,
+      pinchStartTx: v.tx,
+      pinchStartTy: v.ty,
+      moved: true,
+      maxMoveDist: 999,
+      hadMultiTouch: true,
+      samples: [{ x: midX, y: midY, t: nowTs }],
+    };
+  };
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore unsupported capture
+    }
+
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 1) {
+      const v = viewRef.current;
+      gestureRef.current = {
+        axis: v.scale > ZOOM_THRESHOLD ? 'pan' : 'none',
+        startX: e.clientX,
+        startY: e.clientY,
+        startTx: v.tx,
+        startTy: v.ty,
+        startScale: v.scale,
+        pinchStartDist: 0,
+        pinchStartMidX: 0,
+        pinchStartMidY: 0,
+        pinchStartScale: v.scale,
+        pinchStartTx: v.tx,
+        pinchStartTy: v.ty,
+        moved: false,
+        maxMoveDist: 0,
+        hadMultiTouch: false,
+        samples: [{ x: e.clientX, y: e.clientY, t: e.timeStamp }],
+      };
+    } else if (pointersRef.current.size >= 2) {
+      beginPinchFromPointers(e.timeStamp);
+    }
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    const g = gestureRef.current;
+    if (!g) return;
+
+    // 双指捏合无级缩放（按双指中点实时锚定）
+    if (pointersRef.current.size >= 2) {
+      if (g.axis !== 'pinch') {
+        beginPinchFromPointers(e.timeStamp);
+        return;
+      }
+      const pts = Array.from(pointersRef.current.values());
+      const p1 = pts[0];
+      const p2 = pts[1];
+      const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const midX = (p1.x + p2.x) / 2;
+      const midY = (p1.y + p2.y) / 2;
+
+      const rawScale = g.pinchStartScale * (dist / g.pinchStartDist);
+      const nextScale = clamp(rawScale, PINCH_MIN_SCALE, PINCH_MAX_SCALE);
+
+      const { cx, cy } = getStageCenter();
+      const startRelX = g.pinchStartMidX - cx;
+      const startRelY = g.pinchStartMidY - cy;
+      const curRelX = midX - cx;
+      const curRelY = midY - cy;
+      const ratio = nextScale / g.pinchStartScale;
+
+      const nextTx = curRelX - (startRelX - g.pinchStartTx) * ratio;
+      const nextTy = curRelY - (startRelY - g.pinchStartTy) * ratio;
+
+      commitView(
+        { scale: nextScale, tx: nextTx, ty: nextTy, rotation: viewRef.current.rotation },
+        false,
+        1,
+      );
+      return;
+    }
+
+    // 单指/鼠标拖动
+    if (g.axis === 'pinch') return;
+
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    const dist = Math.hypot(dx, dy);
+    if (dist > g.maxMoveDist) g.maxMoveDist = dist;
+    if (dist > 6) g.moved = true;
+
+    g.samples.push({ x: e.clientX, y: e.clientY, t: e.timeStamp });
+    const cutoff = e.timeStamp - VELOCITY_WINDOW_MS * 2;
+    while (g.samples.length > 2 && g.samples[0].t < cutoff) {
+      g.samples.shift();
+    }
+
+    const v = viewRef.current;
+
+    if (g.axis === 'pan') {
+      const fit = getCurrentFit();
+      const bounds = computePanBounds(
+        fit.fitW,
+        fit.fitH,
+        stageSizeRef.current.vw,
+        stageSizeRef.current.vh,
+        v.scale,
+      );
+      const nextTx = applyRubberBand(g.startTx + dx, -bounds.maxTx, bounds.maxTx);
+      const nextTy = applyRubberBand(g.startTy + dy, -bounds.maxTy, bounds.maxTy);
+      viewRef.current = { scale: v.scale, tx: nextTx, ty: nextTy, rotation: v.rotation };
+      syncDomTransform(viewRef.current, false, 1);
+      return;
+    }
+
+    // 未放大态判定手势方向
+    if (g.axis === 'none') {
+      if (dist < 8) return;
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        g.axis = 'swipe-x';
+      } else if (dy > 0) {
+        g.axis = 'dismiss-y';
+      } else {
+        g.axis = 'swipe-x';
+      }
+    }
+
+    if (g.axis === 'swipe-x') {
+      const curIdx = activeIndexRef.current ?? 0;
+      const canGoPrev = curIdx > 0;
+      const canGoNext = curIdx < imagesLenRef.current - 1;
+      const isValidDirection = (dx > 0 && canGoPrev) || (dx < 0 && canGoNext);
+      const nextTx = isValidDirection ? dx : dx * RUBBER_BAND_FACTOR;
+      viewRef.current = { scale: 1, tx: nextTx, ty: 0, rotation: v.rotation };
+      syncDomTransform(viewRef.current, false, 1);
+      return;
+    }
+
+    if (g.axis === 'dismiss-y') {
+      const safeDy = Math.max(0, dy);
+      const progress = clamp(safeDy / DISMISS_SHRINK_RANGE_PX, 0, 1);
+      const dismissScale = 1 - progress * (1 - DISMISS_MIN_SCALE);
+      const backdropOpacity = 1 - progress * 0.72;
+      viewRef.current = {
+        scale: dismissScale,
+        tx: dx * 0.35,
+        ty: safeDy,
+        rotation: v.rotation,
+      };
+      syncDomTransform(viewRef.current, false, backdropOpacity);
+    }
+  };
+
+  const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    pointersRef.current.delete(e.pointerId);
+    const g = gestureRef.current;
+    if (!g) return;
+
+    // 从双指退回单指：如果处于合法放大范围则无缝交接为单指平移，否则等待最后一指松开再弹性回弹
+    if (pointersRef.current.size === 1) {
+      const remaining = Array.from(pointersRef.current.values())[0];
+      const v = viewRef.current;
+      if (v.scale > ZOOM_THRESHOLD && v.scale <= PINCH_SNAP_MAX_SCALE) {
+        gestureRef.current = {
+          axis: 'pan',
+          startX: remaining.x,
+          startY: remaining.y,
+          startTx: v.tx,
+          startTy: v.ty,
+          startScale: v.scale,
+          pinchStartDist: 0,
+          pinchStartMidX: 0,
+          pinchStartMidY: 0,
+          pinchStartScale: v.scale,
+          pinchStartTx: v.tx,
+          pinchStartTy: v.ty,
+          moved: true,
+          maxMoveDist: 999,
+          hadMultiTouch: true,
+          samples: [{ x: remaining.x, y: remaining.y, t: e.timeStamp }],
+        };
+      }
+      return;
+    }
+
+    // 全部手指/鼠标已离开
+    gestureRef.current = null;
+    const v = viewRef.current;
+
+    // 1) 捏合结束弹性吸附：小于 1 弹回 1，大于 4 弹回 4 并边界吸附
+    if (g.hadMultiTouch) {
+      if (v.scale < 1) {
+        commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, true, 1);
+      } else if (v.scale > PINCH_SNAP_MAX_SCALE) {
+        const fit = getCurrentFit();
+        const ratio = PINCH_SNAP_MAX_SCALE / v.scale;
+        const bounds = computePanBounds(
+          fit.fitW,
+          fit.fitH,
+          stageSizeRef.current.vw,
+          stageSizeRef.current.vh,
+          PINCH_SNAP_MAX_SCALE,
+        );
+        commitView(
+          {
+            scale: PINCH_SNAP_MAX_SCALE,
+            tx: clamp(v.tx * ratio, -bounds.maxTx, bounds.maxTx),
+            ty: clamp(v.ty * ratio, -bounds.maxTy, bounds.maxTy),
+            rotation: v.rotation,
+          },
+          true,
+          1,
+        );
+      } else {
+        const fit = getCurrentFit();
+        const bounds = computePanBounds(
+          fit.fitW,
+          fit.fitH,
+          stageSizeRef.current.vw,
+          stageSizeRef.current.vh,
+          v.scale,
+        );
+        commitView(
+          {
+            scale: v.scale,
+            tx: clamp(v.tx, -bounds.maxTx, bounds.maxTx),
+            ty: clamp(v.ty, -bounds.maxTy, bounds.maxTy),
+            rotation: v.rotation,
+          },
+          true,
+          1,
+        );
+      }
+      return;
+    }
+
+    // 2) 判定单击 / 双击
+    if (!cancelled && g.maxMoveDist <= DOUBLE_TAP_MAX_DIST_PX) {
+      const now = e.timeStamp;
+      const last = lastTapRef.current;
+      if (
+        last &&
+        now - last.t <= DOUBLE_TAP_WINDOW_MS &&
+        Math.hypot(e.clientX - last.x, e.clientY - last.y) <= DOUBLE_TAP_MAX_DIST_PX
+      ) {
+        clearSingleTapTimer();
+        lastTapRef.current = null;
+        handleDoubleTapAt(e.clientX, e.clientY);
+      } else if (g.maxMoveDist <= 12) {
+        lastTapRef.current = { x: e.clientX, y: e.clientY, t: now };
+        clearSingleTapTimer();
+        singleTapTimerRef.current = window.setTimeout(() => {
+          singleTapTimerRef.current = null;
+          lastTapRef.current = null;
+          setChromeVisible((vis) => !vis);
+        }, DOUBLE_TAP_WINDOW_MS);
+      } else {
+        lastTapRef.current = { x: e.clientX, y: e.clientY, t: now };
+      }
+      // 复位微小位移
+      if (g.axis !== 'pan' && (v.tx !== 0 || v.ty !== 0 || v.scale !== 1)) {
+        commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, true, 1);
+      }
+      return;
+    }
+
+    const { vx, vy } = computeVelocity(g.samples);
+
+    // 3) 放大态单指拖动释放：短惯性滑行 + 弹簧吸附精确边界
+    if (g.axis === 'pan') {
+      const fit = getCurrentFit();
+      const bounds = computePanBounds(
+        fit.fitW,
+        fit.fitH,
+        stageSizeRef.current.vw,
+        stageSizeRef.current.vh,
+        v.scale,
+      );
+      const speed = Math.hypot(vx, vy);
+      const allowInertia = !cancelled && speed > 0.14;
+      const overX = v.tx < -bounds.maxTx || v.tx > bounds.maxTx;
+      const overY = v.ty < -bounds.maxTy || v.ty > bounds.maxTy;
+      const projX = allowInertia && !overX ? clamp(vx * INERTIA_PROJECTION_MS, -220, 220) : 0;
+      const projY = allowInertia && !overY ? clamp(vy * INERTIA_PROJECTION_MS, -220, 220) : 0;
+      const finalTx = clamp(v.tx + projX, -bounds.maxTx, bounds.maxTx);
+      const finalTy = clamp(v.ty + projY, -bounds.maxTy, bounds.maxTy);
+      commitView({ scale: v.scale, tx: finalTx, ty: finalTy, rotation: v.rotation }, true, 1);
+      return;
+    }
+
+    // 4) 未放大态左右滑页切图
+    if (g.axis === 'swipe-x' && !cancelled) {
+      const dx = e.clientX - g.startX;
+      const curIdx = activeIndexRef.current ?? 0;
+      const canGoPrev = curIdx > 0;
+      const canGoNext = curIdx < imagesLenRef.current - 1;
+
+      if ((dx < -SWIPE_SWITCH_DISTANCE_PX || (vx < -SWIPE_SWITCH_VELOCITY && dx < -24)) && canGoNext) {
+        triggerHaptic(8);
+        switchIndexRef.current(curIdx + 1);
+        return;
+      }
+      if ((dx > SWIPE_SWITCH_DISTANCE_PX || (vx > SWIPE_SWITCH_VELOCITY && dx > 24)) && canGoPrev) {
+        triggerHaptic(8);
+        switchIndexRef.current(curIdx - 1);
+        return;
+      }
+      commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, true, 1);
+      return;
+    }
+
+    // 5) 未放大态下滑缩小退出
+    if (g.axis === 'dismiss-y' && !cancelled) {
+      const dy = e.clientY - g.startY;
+      if (dy > DISMISS_DISTANCE_PX || (vy > DISMISS_VELOCITY && dy > 40)) {
+        triggerHaptic(8);
+        closeRef.current();
+        return;
+      }
+    }
+
+    commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, true, 1);
+  };
+
+  // 原生分享/存相册（仅在支持 navigator.share 的环境展示，HTTP 不报错）
+  const handleShare = useCallback(async () => {
+    if (!current || !canNativeShare || sharingRef.current) return;
+    sharingRef.current = true;
+    setSharing(true);
+    triggerHaptic(8);
+    try {
+      const fullSrc = getPreviewUrl(current);
+      const downloadUrl = getDownloadUrl(current);
+      const fileName = current.fileMeta?.fileName || `qdrop-${current.id}.jpg`;
+
+      const res = await fetch(fullSrc, { credentials: 'same-origin' });
+      if (res.ok) {
+        const blob = await res.blob();
+        const file = new File([blob], fileName, {
+          type: blob.type || current.fileMeta?.mimeType || 'image/jpeg',
+        });
+        if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: fileName });
+          return;
+        }
+      }
+      await navigator.share({
+        title: fileName,
+        url: new URL(downloadUrl, window.location.origin).toString(),
+      });
+    } catch {
+      // 用户取消分享或环境不支持文件分享，静默忽略
+    } finally {
+      sharingRef.current = false;
+      setSharing(false);
+    }
+  }, [current, canNativeShare]);
+
+  if (!isOpen || !current || activeIndex === null) return null;
+
+  const fullSrc = getPreviewUrl(current);
+  const downloadUrl = getDownloadUrl(current);
+  const fileName = current.fileMeta?.fileName || current.title || '图片';
+  const fit = computeFitMetrics(
+    naturalSize.w,
+    naturalSize.h,
+    stageSize.vw,
+    stageSize.vh,
+    rotationState,
+  );
+  const isZoomed = displayScale > ZOOM_THRESHOLD;
+  const formattedScale =
+    displayScale >= 10
+      ? `${Math.round(displayScale)}×`
+      : `${displayScale.toFixed(1).replace(/\.0$/, '')}×`;
+  const dimsText =
+    naturalSize.w > 0 && naturalSize.h > 0
+      ? `${naturalSize.w}×${naturalSize.h}`
+      : current.fileMeta?.width && current.fileMeta?.height
+        ? `${current.fileMeta.width}×${current.fileMeta.height}`
+        : '';
+  const sizeText = current.fileMeta ? formatBytes(current.fileMeta.sizeBytes) : '';
+  const filmStart = Math.max(0, activeIndex - FILMSTRIP_RADIUS);
+  const filmEnd = Math.min(images.length, activeIndex + FILMSTRIP_RADIUS + 1);
+  const visibleFilmstrip = images.length > 1 ? images.slice(filmStart, filmEnd) : [];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 select-none text-white"
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片大图预览"
+    >
+      {/* 纯黑蒙层（下滑退出时透明度同步渐隐） */}
+      <div
+        ref={backdropRef}
+        aria-hidden="true"
+        className="absolute inset-0 bg-black"
+        style={{ opacity: 1 }}
+      />
+
+      {/* 全屏 GPU 手势舞台 */}
+      <div
+        ref={stageRef}
+        className="relative flex h-full w-full items-center justify-center overflow-hidden select-none"
+        style={{
+          touchAction: 'none',
+          cursor: isZoomed ? 'grab' : 'default',
+        }}
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={(e) => handleStagePointerUp(e, false)}
+        onPointerCancel={(e) => handleStagePointerUp(e, true)}
+      >
+        <img
+          ref={imgRef}
+          key={current.id}
+          src={fullSrc}
+          alt={fileName}
+          draggable={false}
+          onLoad={(e) => {
+            const el = e.currentTarget;
+            if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+              naturalRef.current = { w: el.naturalWidth, h: el.naturalHeight };
+              setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+            }
+          }}
+          className="block max-w-none max-h-none select-none will-change-transform"
+          style={{
+            width: `${fit.imgBoxW}px`,
+            height: `${fit.imgBoxH}px`,
+            objectFit: 'contain',
+            transformOrigin: 'center center',
+            transform: `translate3d(${viewRef.current.tx}px, ${viewRef.current.ty}px, 0) scale(${viewRef.current.scale}) rotate(${viewRef.current.rotation}deg)`,
+          }}
+        />
+      </div>
+
+      {/* 桌面端左右切换箭头 */}
+      {canPrev && (
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic(8);
+            onChangeIndex(activeIndex - 1);
+          }}
+          aria-label="上一张"
+          className={`pressable absolute top-1/2 left-3 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-opacity duration-200 hover:bg-white/22 sm:flex ${
+            chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+          }`}
+        >
+          <ChevronLeft className="h-5 w-5" />
+        </button>
+      )}
+      {canNext && (
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic(8);
+            onChangeIndex(activeIndex + 1);
+          }}
+          aria-label="下一张"
+          className={`pressable absolute top-1/2 right-3 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-opacity duration-200 hover:bg-white/22 sm:flex ${
+            chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+          }`}
+        >
+          <ChevronRight className="h-5 w-5" />
+        </button>
+      )}
+
+      {/* 顶栏（叠加渲染，纯图模式淡隐） */}
+      <div
+        className={`pt-safe absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 px-4 pt-3 pb-6 transition-all duration-200 ${
+          chromeVisible
+            ? 'translate-y-0 opacity-100'
+            : 'pointer-events-none -translate-y-2 opacity-0'
+        }`}
+        style={{
+          background:
+            'linear-gradient(to bottom, rgba(0, 0, 0, 0.68) 0%, rgba(0, 0, 0, 0.25) 62%, transparent 100%)',
+        }}
+      >
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭预览"
+          className="pressable flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/14 text-white backdrop-blur-md"
+        >
+          <X className="h-5 w-5" />
+        </button>
+
+        <div className="min-w-0 flex-1 text-center">
+          <div className="font-mono-num text-[13px] font-semibold">
+            {activeIndex + 1} / {images.length}
+          </div>
+          <div className="truncate text-[11px] text-white/70">{fileName}</div>
+        </div>
+
+        {/* 右侧对称占位 / 缩放倍率胶囊 */}
+        <div className="flex w-10 shrink-0 items-center justify-end">
+          {isZoomed && (
+            <button
+              type="button"
+              onClick={handleResetZoom}
+              aria-label="点击复位 1 倍缩放"
+              className="pressable font-mono-num inline-flex h-8 shrink-0 items-center justify-center rounded-full bg-white/20 px-2.5 text-[11.5px] font-semibold text-white backdrop-blur-md"
+            >
+              {formattedScale}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 底栏（胶片缩略图条 + 实用工具条，纯图模式淡隐） */}
+      <div
+        className={`pb-safe absolute inset-x-0 bottom-0 z-20 px-3 pt-10 pb-3 transition-all duration-200 sm:px-4 sm:pb-4 ${
+          chromeVisible
+            ? 'translate-y-0 opacity-100'
+            : 'pointer-events-none translate-y-3 opacity-0'
+        }`}
+        style={{
+          background:
+            'linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.34) 68%, transparent 100%)',
+        }}
+      >
+        <div className="mx-auto flex max-w-[720px] flex-col gap-2.5">
+          {/* 底部可横向滑动迷你缩略图胶片条（仅渲染当前图 ±12 张窗口，避免大房间并发请求） */}
+          {images.length > 1 && (
+            <div className="no-scrollbar mx-auto flex max-w-full items-center gap-1.5 overflow-x-auto px-2 py-1">
+              {visibleFilmstrip.map((img, localIdx) => {
+                const actualIdx = filmStart + localIdx;
+                return (
+                  <FilmstripThumb
+                    key={img.id}
+                    item={img}
+                    index={actualIdx}
+                    active={actualIdx === activeIndex}
+                    onSelectIndex={onChangeIndex}
+                  />
+                );
+              })}
+            </div>
+          )}
+
+          {/* 工具条 */}
+          <div className="flex items-center justify-between gap-2 rounded-[20px] border border-white/12 bg-black/50 px-3 py-2.5 backdrop-blur-xl sm:px-4">
+            {/* 左：旋转 + 原图信息 */}
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={handleRotate}
+                aria-label="顺时针旋转 90 度"
+                title="顺时针旋转 90°"
+                className="pressable flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/12 text-white hover:bg-white/20"
+              >
+                <RotateCw className="h-4 w-4" />
+              </button>
+
+              <div className="min-w-0">
+                <div className="font-mono-num truncate text-[12px] font-medium text-white/95">
+                  {dimsText
+                    ? `${dimsText}${sizeText ? ` · ${sizeText}` : ''}`
+                    : sizeText || fileName}
+                </div>
+                <div className="truncate text-[10.5px] text-white/60">
+                  {dimsText || sizeText ? fileName : '原图预览'}
+                </div>
+              </div>
+            </div>
+
+            {/* 右：分享/存相册 + 保存原图 */}
+            <div className="flex shrink-0 items-center gap-2">
+              {canNativeShare && (
+                <button
+                  type="button"
+                  onClick={() => void handleShare()}
+                  disabled={sharing}
+                  aria-label="分享或存入相册"
+                  className="pressable inline-flex h-9 items-center gap-1 rounded-full bg-white/14 px-3 text-[12.5px] font-medium text-white hover:bg-white/22 disabled:opacity-60"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">分享/存相册</span>
+                  <span className="sm:hidden">分享</span>
+                </button>
+              )}
+
+              <a
+                href={downloadUrl}
+                download={fileName}
+                onClick={() => triggerHaptic(12)}
+                className="pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold text-white sm:px-4"
+                style={{
+                  background: 'var(--brand-gradient)',
+                  boxShadow: 'var(--shadow-brand)',
+                }}
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>保存原图</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

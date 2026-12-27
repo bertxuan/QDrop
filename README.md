@@ -1,0 +1,169 @@
+<div align="center">
+
+<img src="packages/mobile-web/public/icons/icon-192.png" alt="QDrop Logo" width="96" height="96" />
+
+# QDrop
+
+**基于 Rust + Tauri v2 的极致轻盈局域网跨设备快传与实时协作桌面工具**
+
+扫码即连 · 零安装 H5 房间 · 悬浮舱灵感暂存 · 真机推装 · 零 OpenSSL 纯 Rust 内核
+
+<p>
+  <img src="https://img.shields.io/badge/Rust-1.80%2B-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
+  <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0B1220" alt="React 19" />
+  <img src="https://img.shields.io/badge/Tailwind_CSS-v4-38BDF8?style=flat-square&logo=tailwindcss&logoColor=white" alt="Tailwind CSS v4" />
+  <img src="https://img.shields.io/badge/License-MIT-0D6EFF?style=flat-square" alt="MIT License" />
+</p>
+
+</div>
+
+---
+
+QDrop 面向日常跨端传图、剪贴板接力与移动开发者高频真机调试场景而设计。电脑端仅需一个轻盈桌面应用（或单文件 CLI），手机与平板无需安装任何 App，打开系统相机扫码即可进入统一的局域网实时房间，完成文件、原图、文本与协同笔记的双向流转。
+
+> [!NOTE]
+> 当前版本为 **v1.0.0**。底层核心协议与服务引擎 `qdrop-core` 坚持 **纯 Rust、零 OpenSSL / `native-tls`** 架构，为后续扩展多端与移动端动态库（如 HarmonyOS `.so`）保留干净边界。
+
+### 平台支持与分支规范
+
+- **Windows 10/11 (x64)**：深度适配与实机验证，提供 `.msi` / `-setup.exe` 安装包、便携版 `qdrop-desktop.exe` 与 `qdrop.exe` CLI。
+- **macOS (Apple Silicon & Intel)**：通过 GitHub Actions 自动构建 `aarch64` / `x64` 的 `.dmg` 安装包与 CLI 归档（未进行 Apple 公证签名，首次打开需右键点击 →「打开」或执行 `xattr -dr com.apple.quarantine /Applications/QDrop.app`，属实验性桌面支持）。
+- **全平台 H5 扫码端**：iOS / Android / HarmonyOS / macOS / Linux 浏览器零安装即用。
+- **分支规范**：`main` 为稳定发布分支，`dev` 为日常开发分支。
+
+---
+
+## 亮 / 暗双主题视觉展示
+
+QDrop 提供 **「晨光琉璃」浅色** 与 **「深海薄雾」暗色** 双主题，桌面主窗、悬浮舱与手机端 H5 共享同一套青→电光蓝玻璃拟态设计语言（详见 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)）。
+
+### 桌面端主窗口
+
+| 白天 · 「晨光琉璃」房间流（含打包 ZIP / 发剪贴板） | 暗色 · 「深海薄雾」房间流 |
+| :---: | :---: |
+| <img src="docs/images/desktop-light-room.png" alt="QDrop 桌面端浅色房间流" width="380" /> | <img src="docs/images/desktop-dark-room.png" alt="QDrop 桌面端暗色房间流" width="380" /> |
+
+### 活体星轨雷达 & QDrop 悬浮舱
+
+| 白天 · 「晴空星仪」活体星轨雷达 | 暗色 · 「QDrop 悬浮舱」无限循环 3 层卡组 |
+| :---: | :---: |
+| <img src="docs/images/desktop-light-radar.png" alt="QDrop 桌面端浅色雷达视图" width="380" /> | <img src="docs/images/desktop-dark-shelf.png" alt="QDrop 悬浮舱暗色 3 层轮盘卡组" width="340" /> |
+
+### 手机端零安装 H5 房间（390 × 844）
+
+| 白天 · 「晨光琉璃」房间流与画廊 | 暗色 · 「深海薄雾」房间流与画廊 |
+| :---: | :---: |
+| <img src="docs/images/h5-light-room.png" alt="QDrop 手机端 H5 浅色房间流" width="280" /> | <img src="docs/images/h5-dark-room.png" alt="QDrop 手机端 H5 暗色房间流" width="280" /> |
+
+---
+
+## 核心特性
+
+- **零安装扫码 H5 房间**：手机端静态资源通过 `rust-embed` 直接内嵌进 Rust 可执行文件（`crates/qdrop-core/web-dist/`），扫码即开，通过 WebSocket 实时同步文件流、图片画廊、在线设备与双向协同文档。
+- **QDrop 悬浮舱（灵动岛 + 无限循环 3 层卡组）**：独立透明置顶窗口，支持边缘微光胶囊、收发灵动岛提示与展开态投送舱；内置 **恒定高度 3 层无限循环轮盘卡组**，支持滚轮、拖拽与点击后卡循环翻阅，同时集成迷你二维码、拖入上传、发剪贴板与全局快捷键唤出（默认 `Alt+Shift+Q` / `Alt+Shift+V`）。
+- **活体星轨雷达与跨端光波**：基于 `mdns-sd` 自动发现局域网内其他 QDrop 节点与在线 H5 客户端，支持拖拽投送、跨端脉冲光波（Pulse Wave）与彗星轨迹反馈。
+- **手机原生手势看图器与「存全部原图」**：支持双指捏合缩放、双击锚点缩放、放大拖动、左右滑页切图、下滑缩小退出与邻图预加载，并在房间流提供一键 **「存全部原图」** 与旋转/原图保存能力。
+- **纯 Rust 流式打包 ZIP**：桌面端 **「打包 ZIP」** 与 HTTP `GET /api/bundle.zip` 均采用 `streaming_zip.rs` 实现的异步流式 ZIP32/ZIP64（Store 模式 + Data Descriptor + UTF-8 文件名），复用 256 KB 缓冲边读边算 CRC-32，不产生整包临时文件、不把大文件读入内存。
+- **DevDrop 真机推装与构建监听**：自动解析 `.apk` / `.hap` / `.hsp` / `.app` / `.ipa` 安装包元数据，探测本机连接的 Android（`adb`）与 HarmonyOS（`hdc`）真机并一键推装；支持监听构建产物目录，新包生成后自动推送到房间。
+- **细粒度安全锁**：
+  - 默认生成 **96-bit（12 字节）CSPRNG 动态访问令牌**（`?t=...` / `Authorization: Bearer` / `HttpOnly` Cookie），支持可选固定令牌（`persistToken`）；
+  - 可选 **4–6 位 PIN 码** 保护，连续失败 5 次自动锁定 60 秒防爆破，未验证前 `/api/session` 仅返回脱敏状态；
+  - 支持 **只读模式**（`readOnly`）、**条目 TTL 过期** 与 **单次下载阅后即焚**（`singleUse`）；
+  - 内置文件名清洗、Windows 保留名防护与常量时间比较。
+- **轻量、零 OpenSSL 纯 Rust 架构**：HTTP/WS 采用 `axum 0.8` + `tokio`，TLS 使用 `rustls-tls`，本地历史与状态持久化采用 `rusqlite`（`bundled`），图片缩略图与解码采用纯 Rust `image` crate，内置 `Cargo.lock` 审计门禁杜绝 `openssl` / `openssl-sys` / `openssl-src` / `native-tls` / `boring-sys` 混入。
+
+---
+
+## 项目架构（Monorepo）
+
+```text
+QDrop-Next/
+├── crates/
+│   ├── qdrop-core/          # 纯 Rust 核心引擎（零 OpenSSL）：HTTP/WS、mDNS、流式 ZIP、DevDrop、SQLite 与内嵌 H5 资源
+│   │   └── web-dist/        # mobile-web 构建产物（gitignore，编译时由 rust-embed 内嵌）
+│   └── qdrop-cli/           # 命令行工具 `qdrop`（send / clip / serve + 终端二维码）
+├── apps/
+│   └── desktop/             # Tauri v2 + React 19 + Tailwind CSS v4 桌面端（主窗 + QDrop 悬浮舱）
+│       └── src-tauri/       # Tauri 原生壳：双窗口管理、系统托盘、剪贴板、全局热键与 IPC 命令
+├── packages/
+│   ├── mobile-web/          # React 19 + Tailwind CSS v4 零安装扫码 H5 / PWA 房间
+│   └── shared-types/        # 前后端共享 TypeScript 类型与 Tauri IPC 契约定义
+├── scripts/                 # PowerShell 5.1 兼容的自动化开发、质检、图标生成、快捷方式与打包脚本
+└── docs/
+    ├── DESIGN_SYSTEM.md     # 亮 / 暗双主题与玻璃拟态设计系统规范
+    ├── PROTOCOL.md          # HTTP REST / WebSocket / 鉴权与跨层协议契约
+    └── images/              # README 展示截图
+```
+
+---
+
+## 本地开发与一键构建指南
+
+### 环境依赖
+
+- **Rust 工具链**：`rustup` / `cargo`（Edition 2021，Windows 需安装 MSVC Build Tools）
+- **Node.js**：`20+`
+- **pnpm**：推荐与 `package.json` 一致（`pnpm@12.15.0` 或兼容版本）
+- **WebView2 Runtime**：Windows 11 默认自带，Windows 10 需确保已安装
+- **可选（DevDrop）**：Android `adb`、HarmonyOS `hdc`（仅真机推装时需要）
+
+### 常用命令
+
+```powershell
+# 1. 安装工作区前端依赖
+pnpm install
+
+# 2. 启动桌面端 Tauri 开发联调（若缺失 web-dist 会自动先构建 mobile-web）
+.\scripts\dev.ps1 -Mode desktop
+
+# 3. 启动 CLI 服务联调手机端 H5（默认端口 8080，与 mobile-web Vite 代理对齐）
+.\scripts\dev.ps1 -Mode cli
+
+# 4. 全链路质检 + 零 OpenSSL/native-tls 审计 + 真进程 E2E 冒烟
+.\scripts\verify.ps1 -E2E
+
+# 5. 一键构建 Release 产物并生成 SHA256SUMS.txt
+.\scripts\build-release.ps1
+
+# 6. 安装 / 更新开始菜单与桌面快捷方式
+.\scripts\install-shortcut.ps1 -Desktop
+
+# 7. 安全清理前端缓存（追加 -All 可同时清理 Cargo target，内置快捷方式防误删保护）
+.\scripts\clean.ps1
+```
+
+> [!TIP]
+> 根 `package.json` 也提供了对应的 `pnpm` 快捷入口：`pnpm build`、`pnpm typecheck`、`pnpm dev:desktop`、`pnpm dev:cli`、`pnpm verify:e2e`、`pnpm release`、`pnpm shortcut`、`pnpm clean:web` 等。完整参数说明见 [scripts/README.md](scripts/README.md)。
+
+### CLI 快速体验
+
+编译 `qdrop-cli` 后可直接在终端发起局域网快传，终端会自动输出可扫码二维码：
+
+```powershell
+# 启动常驻统一投送房间（默认端口 8080）
+.\target\release\qdrop.exe serve --port 8080
+
+# 分享本地文件或目录，启用 4-6 位 PIN 与单次下载阅后即焚
+.\target\release\qdrop.exe send .\demo.zip --pin 2048 --single-use
+
+# 发送文本或标准输入到房间
+.\target\release\qdrop.exe clip "Hello from QDrop"
+```
+
+---
+
+## 安全与隐私说明
+
+- **纯局域网直连**：文件、图片、文本与协同文档仅在你选择的本地局域网接口上传输，不经过任何第三方云端中转服务器。
+- **动态令牌默认开启**：房间默认生成 96-bit CSPRNG 随机令牌，也可按需开启 4–6 位 PIN 码（5 次失败锁定 60 秒）与只读访问模式。
+- **最小化本地落盘**：流式打包 ZIP 不产生整包临时文件；本地配置、数据库与接收文件默认隔离保存在用户本地目录，且 `.gitignore` 已默认排除 `*.db`、`security.json`、`settings.json`、`watchers.json`、`*.pem`、`*.key`、`.env*` 等敏感与运行时文件。
+- **开源演示截图声明**：本仓库 `docs/images/*.png` 均通过 mock 演示数据与隔离临时房间中的程序生成渐变测试图拍摄，不包含任何真实个人文件、私密路径或密钥。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+Copyright © 2026 Bertxuan.

@@ -1,0 +1,63 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Node / pnpm
+node_modules/
+.pnpm-store/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+apps/desktop/dist/
+packages/*/dist/
+crates/qdrop-core/web-dist/
+*.local
+
+# Tauri generated
+apps/desktop/src-tauri/gen/schemas/
+
+# Runtime & sensitive data
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.p7b
+*.cer
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+security.json
+settings.json
+watchers.json
+*.part
+*.tmp
+*.bak
+
+# Release staging & installers (do not affect source icons)
+release-out/
+SHA256SUMS.txt
+*.exe
+*.msi
+*.dmg
+*.AppImage
+
+# IDE & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Python
+__pycache__/
+*.pyc
+scripts/__pycache__/

@@ -1,0 +1,19 @@
+[package]
+name = "qdrop-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "QDrop 2.0 command-line interface"
+
+[[bin]]
+name = "qdrop"
+path = "src/main.rs"
+
+[dependencies]
+qdrop-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }
+qrcode = "0.14"

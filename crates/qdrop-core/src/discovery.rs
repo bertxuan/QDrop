@@ -1,0 +1,482 @@
+//! 局域网 mDNS 设备发现（`_qdrop._tcp.local.`）与节点直传（纯 Rust）。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use tokio_util::io::ReaderStream;
+
+use crate::sanitize::now_millis;
+use crate::types::{
+    AddTextRequest, DevicePlatform, ItemKind, PeerDevice, RoomItem, TransferDirection,
+    TransferProgressEvent, TransferStatus,
+};
+use crate::{QDropError, CORE_VERSION};
+
+pub const MDNS_SERVICE_TYPE: &str = "_qdrop._tcp.local.";
+
+/// 局域网节点发现回调。
+pub type PeerDiscoveredCallback = Arc<dyn Fn(PeerDevice) + Send + Sync>;
+
+/// 传输进度上报回调。
+pub type ProgressCallback = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
+
+/// 局域网 mDNS 广播与发现服务（后台容错运行，永不阻塞或拖垮主服务）。
+#[derive(Clone)]
+pub struct DiscoveryService {
+    self_id: String,
+    peers: Arc<RwLock<HashMap<String, PeerDevice>>>,
+    fullname_to_peer_id: Arc<RwLock<HashMap<String, String>>>,
+    daemon: Arc<RwLock<Option<ServiceDaemon>>>,
+}
+
+impl DiscoveryService {
+    /// 启动 mDNS 服务广播与局域网节点发现。
+    pub fn start(
+        self_id: String,
+        device_name: String,
+        bind_ip: String,
+        port: u16,
+        on_peer: PeerDiscoveredCallback,
+    ) -> Self {
+        let peers: Arc<RwLock<HashMap<String, PeerDevice>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let fullname_to_peer_id: Arc<RwLock<HashMap<String, String>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let daemon_slot: Arc<RwLock<Option<ServiceDaemon>>> = Arc::new(RwLock::new(None));
+
+        let svc = Self {
+            self_id: self_id.clone(),
+            peers: peers.clone(),
+            fullname_to_peer_id: fullname_to_peer_id.clone(),
+            daemon: daemon_slot.clone(),
+        };
+
+        let daemon = match ServiceDaemon::new() {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!("mDNS 服务启动失败（已容错降级）: {}", err);
+                return svc;
+            }
+        };
+
+        // 注册自身服务
+        let host_label = format!(
+            "qdrop-{}.local.",
+            self_id.chars().take(8).collect::<String>()
+        );
+        let instance_name = format!(
+            "{}-{}",
+            sanitize_instance_name(&device_name),
+            self_id.chars().take(6).collect::<String>()
+        );
+        let platform_str = current_platform_str();
+        let props = [
+            ("id", self_id.as_str()),
+            ("name", device_name.as_str()),
+            ("platform", platform_str),
+            ("version", CORE_VERSION),
+            ("port", &port.to_string()),
+        ];
+
+        if let Ok(service_info) = ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            &instance_name,
+            &host_label,
+            &bind_ip,
+            port,
+            &props[..],
+        ) {
+            if let Err(err) = daemon.register(service_info) {
+                tracing::warn!("mDNS 广播注册失败（已容错降级）: {}", err);
+            } else {
+                tracing::info!(
+                    "mDNS 已广播 {} @ {}:{}",
+                    MDNS_SERVICE_TYPE,
+                    bind_ip,
+                    port
+                );
+            }
+        }
+
+        // 启动浏览线程
+        match daemon.browse(MDNS_SERVICE_TYPE) {
+            Ok(receiver) => {
+                let peers_bg = peers.clone();
+                let fn_map_bg = fullname_to_peer_id.clone();
+                let my_id = self_id.clone();
+                std::thread::Builder::new()
+                    .name("qdrop-mdns-browser".to_string())
+                    .spawn(move || {
+                        while let Ok(event) = receiver.recv() {
+                            match event {
+                                ServiceEvent::ServiceResolved(info) => {
+                                    let props = info.get_properties();
+                                    let fullname = info.get_fullname().to_string();
+                                    let peer_id = props
+                                        .get_property_val_str("id")
+                                        .unwrap_or(&fullname)
+                                        .to_string();
+                                    if peer_id == my_id {
+                                        continue;
+                                    }
+                                    let Some(ip) = info
+                                        .get_addresses_v4()
+                                        .into_iter()
+                                        .next()
+                                        .map(|a| a.to_string())
+                                    else {
+                                        continue;
+                                    };
+                                    let peer_port = info.get_port();
+                                    let name = props
+                                        .get_property_val_str("name")
+                                        .unwrap_or_else(|| info.get_hostname())
+                                        .to_string();
+                                    let platform = parse_platform(
+                                        props.get_property_val_str("platform").unwrap_or("unknown"),
+                                    );
+                                    let version = props
+                                        .get_property_val_str("version")
+                                        .unwrap_or("1.0.0")
+                                        .to_string();
+
+                                    let peer = PeerDevice {
+                                        id: peer_id.clone(),
+                                        name,
+                                        platform,
+                                        base_url: format!("http://{}:{}", ip, peer_port),
+                                        ip,
+                                        port: peer_port,
+                                        version,
+                                        last_seen_at: now_millis(),
+                                        accepts_direct_drop: true,
+                                    };
+
+                                    if let Ok(mut map) = peers_bg.write() {
+                                        map.insert(peer_id.clone(), peer.clone());
+                                    }
+                                    if let Ok(mut fn_map) = fn_map_bg.write() {
+                                        fn_map.insert(fullname, peer_id);
+                                    }
+                                    on_peer(peer);
+                                }
+                                ServiceEvent::ServiceRemoved(_, fullname) => {
+                                    let mapped_id = fn_map_bg
+                                        .write()
+                                        .ok()
+                                        .and_then(|mut fn_map| fn_map.remove(&fullname));
+                                    if let Ok(mut map) = peers_bg.write() {
+                                        if let Some(pid) = mapped_id {
+                                            map.remove(&pid);
+                                        } else {
+                                            map.retain(|k, v| {
+                                                k != &fullname && !fullname.contains(&v.id)
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .ok();
+            }
+            Err(err) => {
+                tracing::warn!("mDNS 节点浏览启动失败（已容错降级）: {}", err);
+            }
+        }
+
+        if let Ok(mut slot) = daemon_slot.write() {
+            *slot = Some(daemon);
+        }
+
+        svc
+    }
+
+    /// 创建一个空壳（不启动网络广播），用于测试或离线环境。
+    pub fn disabled(self_id: String) -> Self {
+        Self {
+            self_id,
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            fullname_to_peer_id: Arc::new(RwLock::new(HashMap::new())),
+            daemon: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// 返回当前已发现的局域网节点列表。
+    pub fn list_peers(&self) -> Vec<PeerDevice> {
+        let now = now_millis();
+        let Ok(mut map) = self.peers.write() else {
+            return Vec::new();
+        };
+        // 超过 5 分钟未刷新的陈旧节点自动清理
+        map.retain(|_, p| now - p.last_seen_at < 5 * 60 * 1000);
+        if let Ok(mut fn_map) = self.fullname_to_peer_id.write() {
+            fn_map.retain(|_, pid| map.contains_key(pid));
+        }
+        let mut list: Vec<PeerDevice> = map.values().cloned().collect();
+        list.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
+        list
+    }
+
+    /// 按 ID 获取指定节点。
+    pub fn get_peer(&self, peer_id: &str) -> Option<PeerDevice> {
+        self.peers
+            .read()
+            .ok()
+            .and_then(|map| map.get(peer_id).cloned())
+    }
+
+    /// 手动注册/更新节点（便于测试或手动添加 IP）。
+    pub fn upsert_peer(&self, peer: PeerDevice) {
+        if peer.id == self.self_id {
+            return;
+        }
+        if let Ok(mut map) = self.peers.write() {
+            map.insert(peer.id.clone(), peer);
+        }
+    }
+
+    /// 优雅关闭 mDNS daemon。
+    pub fn shutdown(&self) {
+        if let Ok(mut slot) = self.daemon.write() {
+            if let Some(d) = slot.take() {
+                let _ = d.shutdown();
+            }
+        }
+    }
+}
+
+/// 将房间条目转发给局域网其他 QDrop 节点的 `/api/peer/drop`（纯 Rust `reqwest` + rustls）。
+pub async fn send_items_to_peer(
+    peer: &PeerDevice,
+    items: Vec<(RoomItem, Option<PathBuf>)>,
+    sender_peer_id: &str,
+    sender_device_name: &str,
+    on_progress: ProgressCallback,
+) -> Result<Vec<TransferProgressEvent>, QDropError> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| QDropError::Internal(format!("创建 HTTP 客户端失败: {}", e)))?;
+
+    let mut events = Vec::with_capacity(items.len());
+    let base = peer.base_url.trim_end_matches('/');
+
+    for (item, maybe_path) in items {
+        let transfer_id = format!("peer_{}", uuid::Uuid::new_v4().simple());
+        let file_name = item
+            .file_meta
+            .as_ref()
+            .map(|m| m.file_name.clone())
+            .unwrap_or_else(|| item.title.clone());
+        let total_bytes = item
+            .file_meta
+            .as_ref()
+            .map(|m| m.size_bytes)
+            .or_else(|| item.text_content.as_ref().map(|t| t.len() as u64))
+            .unwrap_or(0);
+
+        let started_at = now_millis();
+        let make_event = |status: TransferStatus, bytes: u64, err: Option<String>| {
+            let elapsed_secs = ((now_millis() - started_at).max(1) as f64) / 1000.0;
+            let speed = if elapsed_secs > 0.0 {
+                (bytes as f64 / elapsed_secs) as u64
+            } else {
+                0
+            };
+            let percent = if total_bytes > 0 {
+                ((bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
+            } else if status == TransferStatus::Completed {
+                100.0
+            } else {
+                0.0
+            };
+            TransferProgressEvent {
+                transfer_id: transfer_id.clone(),
+                item_id: Some(item.id.clone()),
+                file_name: file_name.clone(),
+                direction: TransferDirection::PeerSend,
+                status,
+                bytes_transferred: bytes,
+                total_bytes,
+                speed_bytes_per_sec: speed,
+                progress_percent: percent,
+                eta_secs: if speed > 0 && total_bytes > bytes {
+                    Some((total_bytes - bytes) / speed)
+                } else {
+                    None
+                },
+                client_id: Some(peer.id.clone()),
+                device_name: Some(peer.name.clone()),
+                error: err,
+                updated_at: now_millis(),
+            }
+        };
+
+        let start_ev = make_event(TransferStatus::Active, 0, None);
+        on_progress(start_ev);
+
+        let send_res = if matches!(item.kind, ItemKind::Text | ItemKind::Link) {
+            let body = AddTextRequest {
+                content: item.text_content.unwrap_or_default(),
+                mime_type: item.text_mime_type,
+                device_name: Some(sender_device_name.to_string()),
+                title: Some(item.title.clone()),
+                ttl_secs: None,
+            };
+            client
+                .post(format!("{}/api/peer/drop", base))
+                .header("X-QDrop-Peer-Id", sender_peer_id)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("转发文本失败: {}", e))
+                .and_then(|resp| {
+                    if resp.status().is_success() {
+                        Ok(())
+                    } else {
+                        Err(format!("对端返回 HTTP {}", resp.status()))
+                    }
+                })
+        } else if let Some(path) = maybe_path {
+            let file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|e| QDropError::Io(e))?;
+            let mime = item
+                .file_meta
+                .as_ref()
+                .map(|m| m.mime_type.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+
+            let stream = ReaderStream::with_capacity(file, 64 * 1024);
+            let on_prog = on_progress.clone();
+            let tid = transfer_id.clone();
+            let iid = Some(item.id.clone());
+            let fname = file_name.clone();
+            let pid = peer.id.clone();
+            let pname = peer.name.clone();
+            let mut sent_bytes: u64 = 0;
+            let mut last_emit = started_at;
+
+            let monitored_stream = stream.map(move |chunk| {
+                if let Ok(ref bytes) = chunk {
+                    sent_bytes += bytes.len() as u64;
+                    let now = now_millis();
+                    if now - last_emit >= 100 || sent_bytes >= total_bytes {
+                        last_emit = now;
+                        let elapsed = ((now - started_at).max(1) as f64) / 1000.0;
+                        let speed = (sent_bytes as f64 / elapsed) as u64;
+                        let percent = if total_bytes > 0 {
+                            ((sent_bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        on_prog(TransferProgressEvent {
+                            transfer_id: tid.clone(),
+                            item_id: iid.clone(),
+                            file_name: fname.clone(),
+                            direction: TransferDirection::PeerSend,
+                            status: TransferStatus::Active,
+                            bytes_transferred: sent_bytes,
+                            total_bytes,
+                            speed_bytes_per_sec: speed,
+                            progress_percent: percent,
+                            eta_secs: if speed > 0 && total_bytes > sent_bytes {
+                                Some((total_bytes - sent_bytes) / speed)
+                            } else {
+                                None
+                            },
+                            client_id: Some(pid.clone()),
+                            device_name: Some(pname.clone()),
+                            error: None,
+                            updated_at: now,
+                        });
+                    }
+                }
+                chunk
+            });
+
+            let part = reqwest::multipart::Part::stream_with_length(
+                reqwest::Body::wrap_stream(monitored_stream),
+                total_bytes,
+            )
+            .file_name(file_name.clone())
+            .mime_str(&mime)
+            .map_err(|e| QDropError::Internal(format!("构造 MIME 失败: {}", e)))?;
+
+            let form = reqwest::multipart::Form::new()
+                .text("deviceName", sender_device_name.to_string())
+                .part("file", part);
+
+            client
+                .post(format!("{}/api/peer/drop", base))
+                .header("X-QDrop-Peer-Id", sender_peer_id)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| format!("转发文件失败: {}", e))
+                .and_then(|resp| {
+                    if resp.status().is_success() {
+                        Ok(())
+                    } else {
+                        Err(format!("对端返回 HTTP {}", resp.status()))
+                    }
+                })
+        } else {
+            Err("条目缺少本地文件源".to_string())
+        };
+
+        let final_ev = match send_res {
+            Ok(()) => make_event(TransferStatus::Completed, total_bytes, None),
+            Err(err_msg) => make_event(TransferStatus::Failed, 0, Some(err_msg)),
+        };
+        on_progress(final_ev.clone());
+        events.push(final_ev);
+    }
+
+    Ok(events)
+}
+
+fn sanitize_instance_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    if s.is_empty() {
+        "qdrop".to_string()
+    } else {
+        s
+    }
+}
+
+fn current_platform_str() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+fn parse_platform(s: &str) -> DevicePlatform {
+    match s.to_ascii_lowercase().as_str() {
+        "windows" => DevicePlatform::Windows,
+        "macos" => DevicePlatform::Macos,
+        "linux" => DevicePlatform::Linux,
+        "android" => DevicePlatform::Android,
+        "harmonyos" | "harmony" => DevicePlatform::HarmonyOs,
+        "ios" => DevicePlatform::Ios,
+        "web" => DevicePlatform::Web,
+        _ => DevicePlatform::Unknown,
+    }
+}

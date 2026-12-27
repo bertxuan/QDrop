@@ -1,0 +1,767 @@
+import type { RoomItem, TransferDirection } from '@qdrop/shared-types';
+import {
+  Download,
+  File,
+  FileText,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Package,
+  Send,
+  Trash2,
+  UploadCloud,
+} from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getDownloadUrl, getPreviewUrl, getThumbnailUrl } from '../lib/api';
+import {
+  formatBytes,
+  formatSpeed,
+  isPackageItem,
+  triggerHaptic,
+} from '../lib/format';
+import { useActiveTransfers } from '../lib/transferStore';
+import type { FilterCategory } from '../types';
+import { ItemCard } from './ItemCard';
+
+interface RoomFeedProps {
+  items: RoomItem[];
+  readOnly: boolean;
+  loading: boolean;
+  highlightedItemId?: string | null;
+  onDelete: (id: string) => void;
+  onOpenImage: (images: RoomItem[], index: number) => void;
+  onFilesDrop: (files: FileList) => void;
+  onOpenFlickStage?: () => void;
+  onToast: (
+    level: 'success' | 'error' | 'info' | 'warning',
+    title: string,
+    description?: string,
+  ) => void;
+}
+
+const FILTERS: Array<{ key: FilterCategory; label: string; icon: typeof Layers }> = [
+  { key: 'all', label: '全部', icon: Layers },
+  { key: 'image', label: '图片', icon: ImageIcon },
+  { key: 'file', label: '文件', icon: File },
+  { key: 'package', label: '安装包', icon: Package },
+  { key: 'text', label: '文本', icon: FileText },
+];
+
+function matchesFilter(item: RoomItem, filter: FilterCategory): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'image') return item.kind === 'image';
+  if (filter === 'package') return isPackageItem(item);
+  if (filter === 'text') return item.kind === 'text' || item.kind === 'link';
+  if (filter === 'file') {
+    return (
+      !isPackageItem(item) &&
+      (item.kind === 'file' || item.kind === 'video' || item.kind === 'audio')
+    );
+  }
+  return true;
+}
+
+const GALLERY_PAGE_SIZE = 36;
+const LIST_PAGE_SIZE = 40;
+
+const DIRECTION_LABELS: Record<TransferDirection, string> = {
+  upload: '接收中',
+  download: '下载中',
+  install: '安装中',
+  peerSend: '直发中',
+  peerReceive: '接收中',
+};
+
+const ActiveTransfersBanner = memo(function ActiveTransfersBanner() {
+  const transfers = useActiveTransfers();
+  if (transfers.length === 0) return null;
+
+  return (
+    <div
+      className="mb-3 space-y-2"
+      aria-label="实时传输进度"
+    >
+      {transfers.map((tr) => {
+        const pct = Math.max(0, Math.min(100, Math.round(tr.progressPercent)));
+        const label = DIRECTION_LABELS[tr.direction] || '传输中';
+        return (
+          <div
+            key={tr.transferId}
+            className="glass-card-lite animate-fade-up rounded-[18px] px-3.5 py-2.5"
+            style={{ borderColor: 'var(--border-brand)' }}
+          >
+            <div className="flex items-center gap-2.5">
+              <div
+                className="flex h-7.5 w-7.5 shrink-0 items-center justify-center rounded-[10px]"
+                style={{
+                  background: 'var(--brand-gradient-soft)',
+                  color: 'var(--text-brand)',
+                }}
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[12.5px] font-semibold">
+                    {tr.fileName}
+                  </span>
+                  <span
+                    className="font-mono-num shrink-0 text-[11.5px] font-bold"
+                    style={{ color: 'var(--text-brand)' }}
+                  >
+                    {pct}%
+                  </span>
+                </div>
+                <div
+                  className="font-mono-num mt-0.5 flex flex-wrap items-center gap-x-2 text-[10.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span>{label}</span>
+                  {tr.totalBytes > 0 && (
+                    <>
+                      <span className="opacity-40">·</span>
+                      <span>
+                        {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)}
+                      </span>
+                    </>
+                  )}
+                  {tr.speedBytesPerSec > 0 && (
+                    <>
+                      <span className="opacity-40">·</span>
+                      <span style={{ color: 'var(--text-brand)' }}>
+                        {formatSpeed(tr.speedBytesPerSec)}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div
+              className="mt-2 h-1 w-full overflow-hidden rounded-full"
+              style={{ background: 'var(--bg-inset)' }}
+            >
+              <div
+                className="h-full rounded-full transition-[width] duration-150"
+                style={{
+                  width: `${Math.max(4, pct)}%`,
+                  background: 'var(--brand-gradient)',
+                }}
+              />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+interface LoadMoreSentinelProps {
+  shown: number;
+  total: number;
+  onLoadMore: () => void;
+}
+
+function LoadMoreSentinel({ shown, total, onLoadMore }: LoadMoreSentinelProps) {
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const onLoadMoreRef = useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
+
+  useEffect(() => {
+    const node = sentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            onLoadMoreRef.current();
+            break;
+          }
+        }
+      },
+      { rootMargin: '260px' },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [shown, total]);
+
+  return (
+    <div ref={sentinelRef} className="flex justify-center pt-1 pb-2">
+      <button
+        type="button"
+        onClick={() => {
+          triggerHaptic(6);
+          onLoadMore();
+        }}
+        className="pressable font-mono-num rounded-full px-3.5 py-1.5 text-[11.5px] font-medium"
+        style={{
+          background: 'var(--bg-inset)',
+          color: 'var(--text-secondary)',
+          border: '1px solid var(--border-subtle)',
+        }}
+      >
+        已展示 {shown} / {total}，上滑加载更多
+      </button>
+    </div>
+  );
+}
+
+interface GalleryThumbProps {
+  item: RoomItem;
+  readOnly: boolean;
+  highlighted?: boolean;
+  onOpenImage: (item: RoomItem) => void;
+  onDelete: (id: string) => void;
+}
+
+const GalleryThumb = memo(function GalleryThumb({
+  item,
+  readOnly,
+  highlighted = false,
+  onOpenImage,
+  onDelete,
+}: GalleryThumbProps) {
+  const [fallback, setFallback] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const src = fallback ? getPreviewUrl(item) : getThumbnailUrl(item, 360);
+
+  return (
+    <div
+      data-item-id={item.id}
+      className={`glass-card-lite qdrop-list-item animate-fade-up group relative aspect-square overflow-hidden rounded-[18px] lg:aspect-[4/3] ${
+        highlighted ? 'pulse-wave-item-highlight' : ''
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => onOpenImage(item)}
+        className="block h-full w-full"
+        aria-label={`预览 ${item.fileMeta?.fileName || '图片'}`}
+      >
+        <img
+          src={src}
+          alt={item.fileMeta?.fileName || '图片'}
+          loading="lazy"
+          decoding="async"
+          onError={() => setFallback(true)}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+        />
+        <div
+          className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between px-2.5 pt-6 pb-2 text-white"
+          style={{
+            background: 'linear-gradient(to top, rgba(6, 12, 24, 0.62) 0%, transparent 100%)',
+          }}
+        >
+          <span className="truncate text-[10.5px] font-medium">
+            {item.fileMeta ? formatBytes(item.fileMeta.sizeBytes) : ''}
+          </span>
+        </div>
+      </button>
+
+      {!readOnly && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!confirmDel) {
+              triggerHaptic(8);
+              setConfirmDel(true);
+              window.setTimeout(() => setConfirmDel(false), 2600);
+              return;
+            }
+            triggerHaptic(16);
+            onDelete(item.id);
+          }}
+          aria-label="删除图片"
+          className="pressable absolute top-2 right-2 flex h-7 items-center gap-0.5 rounded-full px-2 text-white backdrop-blur-md"
+          style={{
+            background: confirmDel ? 'rgba(223, 43, 86, 0.88)' : 'rgba(9, 18, 32, 0.48)',
+          }}
+        >
+          <Trash2 className="h-3 w-3" />
+          {confirmDel && <span className="text-[10px] font-semibold">删</span>}
+        </button>
+      )}
+    </div>
+  );
+});
+
+export function RoomFeed({
+  items,
+  readOnly,
+  loading,
+  highlightedItemId = null,
+  onDelete,
+  onOpenImage,
+  onFilesDrop,
+  onOpenFlickStage,
+  onToast,
+}: RoomFeedProps) {
+  const [filter, setFilter] = useState<FilterCategory>('all');
+  const [galleryLimit, setGalleryLimit] = useState(GALLERY_PAGE_SIZE);
+  const [listLimit, setListLimit] = useState(LIST_PAGE_SIZE);
+  const [dragging, setDragging] = useState(false);
+  const [batchSaveProgress, setBatchSaveProgress] = useState<{ current: number; total: number } | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  const batchTimerRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
+
+  // 切换筛选时重置窗口化数量
+  useEffect(() => {
+    setGalleryLimit(GALLERY_PAGE_SIZE);
+    setListLimit(LIST_PAGE_SIZE);
+  }, [filter]);
+
+  // 清空房间时重置窗口化数量回初始上限
+  useEffect(() => {
+    if (items.length === 0) {
+      setGalleryLimit(GALLERY_PAGE_SIZE);
+      setListLimit(LIST_PAGE_SIZE);
+    }
+  }, [items.length]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      if (batchTimerRef.current !== null) {
+        window.clearTimeout(batchTimerRef.current);
+        batchTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const counts = useMemo(() => {
+    const map: Record<FilterCategory, number> = {
+      all: items.length,
+      image: 0,
+      file: 0,
+      package: 0,
+      text: 0,
+    };
+    for (const item of items) {
+      if (item.kind === 'image') map.image += 1;
+      else if (isPackageItem(item)) map.package += 1;
+      else if (item.kind === 'text' || item.kind === 'link') map.text += 1;
+      else map.file += 1;
+    }
+    return map;
+  }, [items]);
+
+  const filteredItems = useMemo(
+    () => items.filter((item) => matchesFilter(item, filter)),
+    [items, filter],
+  );
+
+  const allImages = useMemo(
+    () => items.filter((item) => item.kind === 'image' && Boolean(item.fileMeta)),
+    [items],
+  );
+  const allImagesRef = useRef<RoomItem[]>(allImages);
+  allImagesRef.current = allImages;
+
+  const handleOpenGalleryImage = useCallback(
+    (target: RoomItem) => {
+      const list = allImagesRef.current;
+      const idx = list.findIndex((a) => a.id === target.id);
+      onOpenImage(list, Math.max(0, idx));
+    },
+    [onOpenImage],
+  );
+
+  const handleLoadMoreGallery = useCallback(() => {
+    setGalleryLimit((prev) => prev + GALLERY_PAGE_SIZE);
+  }, []);
+
+  const handleLoadMoreList = useCallback(() => {
+    setListLimit((prev) => prev + LIST_PAGE_SIZE);
+  }, []);
+
+  const nonImageItems = useMemo(
+    () => filteredItems.filter((item) => !(item.kind === 'image' && Boolean(item.fileMeta))),
+    [filteredItems],
+  );
+
+  const filteredImages = useMemo(
+    () => filteredItems.filter((item) => item.kind === 'image' && Boolean(item.fileMeta)),
+    [filteredItems],
+  );
+
+  const showGallerySection =
+    (filter === 'image' && filteredImages.length > 0) ||
+    (filter === 'all' && filteredImages.length >= 2);
+
+  const visibleGalleryImages = useMemo(
+    () => filteredImages.slice(0, galleryLimit),
+    [filteredImages, galleryLimit],
+  );
+
+  const visibleNonImageItems = useMemo(
+    () => (filter === 'all' ? nonImageItems.slice(0, listLimit) : []),
+    [filter, nonImageItems, listLimit],
+  );
+
+  const visibleFlatItems = useMemo(
+    () => filteredItems.slice(0, listLimit),
+    [filteredItems, listLimit],
+  );
+
+  useEffect(() => {
+    if (!highlightedItemId) return;
+    const existsInItems = items.some((item) => item.id === highlightedItemId);
+    if (!existsInItems) return;
+
+    const existsInFiltered = filteredItems.some((item) => item.id === highlightedItemId);
+    if (!existsInFiltered && filter !== 'all') {
+      setFilter('all');
+      return;
+    }
+
+    // 若目标条目在窗口之外，自动扩容窗口以便高亮并滚动定位
+    if (showGallerySection) {
+      const imgIdx = filteredImages.findIndex((item) => item.id === highlightedItemId);
+      if (imgIdx >= galleryLimit) {
+        setGalleryLimit(imgIdx + GALLERY_PAGE_SIZE);
+        return;
+      }
+      if (filter === 'all') {
+        const nonImgIdx = nonImageItems.findIndex((item) => item.id === highlightedItemId);
+        if (nonImgIdx >= listLimit) {
+          setListLimit(nonImgIdx + LIST_PAGE_SIZE);
+          return;
+        }
+      }
+    } else {
+      const flatIdx = filteredItems.findIndex((item) => item.id === highlightedItemId);
+      if (flatIdx >= listLimit) {
+        setListLimit(flatIdx + LIST_PAGE_SIZE);
+        return;
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      const container = feedRef.current;
+      if (!container) return;
+      const nodes = container.querySelectorAll<HTMLElement>('[data-item-id]');
+      for (const node of nodes) {
+        if (node.getAttribute('data-item-id') === highlightedItemId) {
+          node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          break;
+        }
+      }
+    }, 60);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    highlightedItemId,
+    items,
+    filteredItems,
+    filteredImages,
+    nonImageItems,
+    showGallerySection,
+    galleryLimit,
+    listLimit,
+    filter,
+  ]);
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (readOnly) return;
+    e.preventDefault();
+    setDragging(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    const related = e.relatedTarget as Node | null;
+    if (related && e.currentTarget.contains(related)) return;
+    setDragging(false);
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (readOnly) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onFilesDrop(e.dataTransfer.files);
+    }
+  };
+
+  const handleSaveAllImages = useCallback(() => {
+    if (batchSaveProgress !== null) return;
+    const targets = filteredImages.slice();
+    if (targets.length === 0) return;
+
+    triggerHaptic(10);
+    const total = targets.length;
+    if (total > 8) {
+      onToast('info', `正在依次保存 ${total} 张原图…`, '请保持当前页面打开，原图将直接保存');
+    }
+
+    const triggerOne = (item: RoomItem) => {
+      const link = document.createElement('a');
+      link.href = getDownloadUrl(item);
+      link.download = item.fileMeta?.fileName || `${item.id}.jpg`;
+      link.rel = 'noopener';
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      window.setTimeout(() => {
+        link.remove();
+      }, 150);
+    };
+
+    let index = 0;
+    const runNext = () => {
+      if (unmountedRef.current) return;
+      const item = targets[index];
+      setBatchSaveProgress({ current: index + 1, total });
+      triggerOne(item);
+      index += 1;
+
+      if (index < total) {
+        batchTimerRef.current = window.setTimeout(runNext, 320);
+      } else {
+        batchTimerRef.current = window.setTimeout(() => {
+          batchTimerRef.current = null;
+          if (!unmountedRef.current) {
+            setBatchSaveProgress(null);
+            triggerHaptic(12);
+            onToast('success', `已发起保存 ${total} 张原图`);
+          }
+        }, 320);
+      }
+    };
+
+    runNext();
+  }, [batchSaveProgress, filteredImages, onToast]);
+
+  return (
+    <div
+      ref={feedRef}
+      className="mx-auto w-full min-w-0 max-w-[680px] overflow-x-hidden px-4 pb-[calc(10.5rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:max-w-none lg:overflow-x-visible lg:px-0 lg:pb-8"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* 拖拽投送微光提示（桌面端浏览器访问时友好体验） */}
+      {dragging && !readOnly && (
+        <div
+          className="pointer-events-none fixed inset-4 z-40 flex flex-col items-center justify-center rounded-[28px] border-2 border-dashed text-center"
+          style={{
+            borderColor: 'var(--brand-cyan)',
+            background: 'var(--bg-surface-hover)',
+            backdropFilter: 'blur(18px)',
+          }}
+        >
+          <UploadCloud className="h-10 w-10" style={{ color: 'var(--brand-cyan)' }} />
+          <p className="mt-2 text-[16px] font-semibold">松开即可轻快投送到房间</p>
+        </div>
+      )}
+
+      {/* 分类筛选芯片 */}
+      <div className="mb-3 flex min-w-0 items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <div
+            className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto py-0.5 pr-3 sm:gap-1.5 sm:pr-5"
+            style={{
+              maskImage: 'linear-gradient(to right, #000 0%, #000 calc(100% - 14px), transparent 100%)',
+              WebkitMaskImage: 'linear-gradient(to right, #000 0%, #000 calc(100% - 14px), transparent 100%)',
+            }}
+          >
+            {FILTERS.map((f) => {
+              const Icon = f.icon;
+              const active = filter === f.key;
+              const count = counts[f.key];
+              return (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic(6);
+                    setFilter(f.key);
+                  }}
+                  className="pressable inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[11.5px] font-medium sm:px-3 sm:text-[12px]"
+                  style={{
+                    background: active ? 'var(--brand-gradient-soft)' : 'var(--bg-surface)',
+                    color: active ? 'var(--text-brand)' : 'var(--text-secondary)',
+                    border: active ? '1px solid var(--border-brand)' : '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{f.label}</span>
+                  {count > 0 && (
+                    <span className="font-mono-num text-[10.5px] opacity-75">{count}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {!readOnly && onOpenFlickStage && (
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic(10);
+              onOpenFlickStage();
+            }}
+            className="pressable glass-card hidden shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-semibold lg:inline-flex"
+            style={{
+              color: 'var(--text-brand)',
+              borderColor: 'var(--border-brand)',
+            }}
+            title="打开隔空甩传台"
+          >
+            <Send className="h-3.5 w-3.5 -rotate-45" />
+            <span>甩传台</span>
+          </button>
+        )}
+      </div>
+
+      {/* 独立订阅 WS 高频传输进度横幅，不触发 RoomFeed 与卡片重绘 */}
+      <ActiveTransfersBanner />
+
+      {/* 加载态 */}
+      {loading && items.length === 0 ? (
+        <div className="space-y-3 pt-2">
+          {[1, 2, 3].map((k) => (
+            <div
+              key={k}
+              className="glass-card h-24 animate-pulse rounded-[20px]"
+            />
+          ))}
+        </div>
+      ) : filteredItems.length === 0 ? (
+        /* 轻盈空状态 */
+        <div className="glass-card animate-fade-up mt-4 flex flex-col items-center justify-center rounded-[26px] px-6 py-12 text-center">
+          <div
+            className="mb-4 flex h-14 w-14 items-center justify-center rounded-[20px]"
+            style={{
+              background: 'var(--brand-gradient-soft)',
+              color: 'var(--text-brand)',
+            }}
+          >
+            <UploadCloud className="h-7 w-7" />
+          </div>
+          <h3 className="text-[17px] font-semibold tracking-tight">
+            {filter === 'all' ? '房间还是空的，轻轻拖点内容进来' : '当前分类暂无内容'}
+          </h3>
+          <p
+            className="mt-1.5 max-w-[300px] text-[13px] leading-relaxed"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {readOnly ? (
+              '当前房间为只读模式，等待电脑端投送文件或文字。'
+            ) : (
+              <>
+                <span className="lg:hidden">点击下方「相册 / 拍照 / 文件 / 发文字」即可实时同步到电脑。</span>
+                <span className="hidden lg:inline">拖拽文件到左侧投送区，或直接按 Ctrl+V 粘贴图片、文件与文字。</span>
+              </>
+            )}
+          </p>
+        </div>
+      ) : showGallerySection ? (
+        <div className="space-y-3">
+          {/* 多图画廊宫格直看 */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between px-0.5">
+              <span className="flex items-center gap-1.5 text-[12px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                <ImageIcon className="h-3.5 w-3.5" style={{ color: 'var(--text-brand)' }} />
+                图片画廊 · {filteredImages.length} 张（轻触大图预览）
+              </span>
+              {filteredImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleSaveAllImages}
+                  disabled={batchSaveProgress !== null}
+                  className="pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold disabled:opacity-70"
+                  style={{
+                    color: 'var(--text-brand)',
+                    background: 'var(--brand-gradient-soft)',
+                    border: '1px solid var(--border-brand)',
+                  }}
+                >
+                  {batchSaveProgress !== null ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>
+                        保存中 {batchSaveProgress.current}/{batchSaveProgress.total}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3 w-3" />
+                      <span>存全部原图</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-2 lg:gap-3">
+              {visibleGalleryImages.map((img) => (
+                <GalleryThumb
+                  key={img.id}
+                  item={img}
+                  readOnly={readOnly}
+                  highlighted={highlightedItemId === img.id}
+                  onDelete={onDelete}
+                  onOpenImage={handleOpenGalleryImage}
+                />
+              ))}
+            </div>
+
+            {visibleGalleryImages.length < filteredImages.length && (
+              <LoadMoreSentinel
+                shown={visibleGalleryImages.length}
+                total={filteredImages.length}
+                onLoadMore={handleLoadMoreGallery}
+              />
+            )}
+          </section>
+
+          {/* 其余条目流 */}
+          {filter === 'all' &&
+            visibleNonImageItems.map((item) => (
+              <ItemCard
+                key={item.id}
+                item={item}
+                readOnly={readOnly}
+                highlighted={highlightedItemId === item.id}
+                onDelete={onDelete}
+                onToast={onToast}
+              />
+            ))}
+
+          {filter === 'all' && visibleNonImageItems.length < nonImageItems.length && (
+            <LoadMoreSentinel
+              shown={visibleNonImageItems.length}
+              total={nonImageItems.length}
+              onLoadMore={handleLoadMoreList}
+            />
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {visibleFlatItems.map((item) => (
+            <ItemCard
+              key={item.id}
+              item={item}
+              readOnly={readOnly}
+              highlighted={highlightedItemId === item.id}
+              onDelete={onDelete}
+              onToast={onToast}
+              onOpenImage={item.kind === 'image' ? handleOpenGalleryImage : undefined}
+            />
+          ))}
+
+          {visibleFlatItems.length < filteredItems.length && (
+            <LoadMoreSentinel
+              shown={visibleFlatItems.length}
+              total={filteredItems.length}
+              onLoadMore={handleLoadMoreList}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,26 @@
+{
+  "name": "qdrop-next",
+  "private": true,
+  "version": "1.0.0",
+  "description": "QDrop 2.0 monorepo (Rust + Tauri v2 + React 19 + Tailwind v4)",
+  "packageManager": "pnpm@12.15.0",
+  "scripts": {
+    "build:mobile": "pnpm --filter @qdrop/mobile-web build",
+    "build:desktop": "pnpm --filter @qdrop/desktop build",
+    "build": "pnpm build:mobile && pnpm build:desktop",
+    "typecheck": "pnpm -r typecheck",
+    "dev:mobile": "pnpm --filter @qdrop/mobile-web dev",
+    "dev:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Mode desktop",
+    "dev:desktop:web": "pnpm --filter @qdrop/desktop dev",
+    "dev:cli": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Mode cli",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
+    "verify:e2e": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -E2E",
+    "verify:clippy": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Clippy",
+    "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1",
+    "release:fast": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -SkipTests",
+    "release:portable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -SkipTests -PortableOnly",
+    "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-shortcut.ps1",
+    "clean:web": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean.ps1",
+    "clean:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean.ps1 -All"
+  }
+}

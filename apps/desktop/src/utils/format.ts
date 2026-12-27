@@ -1,0 +1,291 @@
+import type {
+  DevicePlatform,
+  ItemKind,
+  PackageKind,
+  RoomItem,
+  TransferDirection,
+} from '@qdrop/shared-types';
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / 1024 ** exp;
+  return `${val >= 100 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
+}
+
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    return '0 KB/s';
+  }
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatEta(etaSecs: number | null): string {
+  if (etaSecs === null || !Number.isFinite(etaSecs) || etaSecs <= 0) {
+    return '--';
+  }
+  const secs = Math.round(etaSecs);
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m${rem > 0 ? `${rem}s` : ''}`;
+}
+
+export function formatRelativeTime(timestampMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 10) return '刚刚';
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const d = new Date(timestampMs);
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hour = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${month}-${day} ${hour}:${min}`;
+}
+
+export function formatClockTime(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  const hour = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  const sec = String(d.getSeconds()).padStart(2, '0');
+  return `${hour}:${min}:${sec}`;
+}
+
+export function getPlatformLabel(platform: DevicePlatform): string {
+  switch (platform) {
+    case 'windows':
+      return 'Windows';
+    case 'macos':
+      return 'macOS';
+    case 'linux':
+      return 'Linux';
+    case 'android':
+      return 'Android';
+    case 'harmonyOs':
+      return 'HarmonyOS';
+    case 'ios':
+      return 'iOS';
+    case 'web':
+      return 'Web';
+    default:
+      return '设备';
+  }
+}
+
+export function getDirectionLabel(direction: TransferDirection): string {
+  switch (direction) {
+    case 'upload':
+      return '收到';
+    case 'download':
+      return '发出';
+    case 'install':
+      return '推装';
+    case 'peerSend':
+      return '直发';
+    case 'peerReceive':
+      return '直收';
+  }
+}
+
+export interface PackageBadgeMeta {
+  label: string;
+  color: string;
+  bg: string;
+  toolKind: 'adb' | 'hdc' | null;
+  platformName: string;
+}
+
+export function getPackageBadgeMeta(kind: PackageKind): PackageBadgeMeta {
+  switch (kind) {
+    case 'apk':
+      return {
+        label: '.APK',
+        color: 'var(--pkg-apk)',
+        bg: 'rgba(16, 185, 129, 0.14)',
+        toolKind: 'adb',
+        platformName: 'Android',
+      };
+    case 'hap':
+      return {
+        label: '.HAP',
+        color: 'var(--pkg-hap)',
+        bg: 'rgba(10, 89, 247, 0.16)',
+        toolKind: 'hdc',
+        platformName: 'HarmonyOS',
+      };
+    case 'hsp':
+      return {
+        label: '.HSP',
+        color: 'var(--pkg-hap)',
+        bg: 'rgba(10, 89, 247, 0.16)',
+        toolKind: 'hdc',
+        platformName: 'HarmonyOS',
+      };
+    case 'app':
+      return {
+        label: '.APP',
+        color: 'var(--pkg-hap)',
+        bg: 'rgba(10, 89, 247, 0.14)',
+        toolKind: 'hdc',
+        platformName: 'HarmonyOS',
+      };
+    case 'ipa':
+      return {
+        label: '.IPA',
+        color: 'var(--pkg-ipa)',
+        bg: 'rgba(129, 140, 248, 0.16)',
+        toolKind: null,
+        platformName: 'iOS',
+      };
+    default:
+      return {
+        label: '.PKG',
+        color: 'var(--pkg-other)',
+        bg: 'rgba(148, 163, 184, 0.14)',
+        toolKind: null,
+        platformName: '安装包',
+      };
+  }
+}
+
+export function getItemKindLabel(kind: ItemKind): string {
+  switch (kind) {
+    case 'image':
+      return '图片';
+    case 'video':
+      return '视频';
+    case 'audio':
+      return '音频';
+    case 'package':
+      return '安装包';
+    case 'text':
+      return '文本';
+    case 'link':
+      return '链接';
+    default:
+      return '文件';
+  }
+}
+
+export function resolveMediaUrl(
+  serverUrl: string,
+  rawUrl: string | null | undefined,
+  token: string,
+  tokenEnabled: boolean,
+  hostPinSession?: string,
+): string | null {
+  if (!rawUrl) return null;
+  if (
+    rawUrl.startsWith('data:') ||
+    rawUrl.startsWith('blob:') ||
+    rawUrl.startsWith('http://') ||
+    rawUrl.startsWith('https://')
+  ) {
+    return rawUrl;
+  }
+  const base = serverUrl.replace(/\/+$/, '');
+  const path = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
+  const params: string[] = [];
+  if (tokenEnabled && token) {
+    params.push(`t=${encodeURIComponent(token)}`);
+  }
+  if (hostPinSession) {
+    params.push(`pin_session=${encodeURIComponent(hostPinSession)}`);
+  }
+  if (params.length === 0) {
+    return `${base}${path}`;
+  }
+  const sep = path.includes('?') ? '&' : '?';
+  return `${base}${path}${sep}${params.join('&')}`;
+}
+
+export function isInstallablePackage(item: RoomItem): boolean {
+  if (item.kind !== 'package' || !item.fileMeta) return false;
+  const kind = item.fileMeta.packageMeta?.kind;
+  return kind === 'apk' || kind === 'hap' || kind === 'hsp';
+}
+
+export function isCodeLikeText(text: string): boolean {
+  return (
+    text.includes('\n') &&
+    /[{};()=>]|const |let |import |fn |class |struct |SELECT |curl /i.test(text)
+  );
+}
+
+export function isUrlText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.includes('\n') || trimmed.includes(' ')) return false;
+  return /^https?:\/\/[^\s]+$/i.test(trimmed);
+}
+
+export function formatRemainingTtl(expiresAt: number | null): string | null {
+  if (!expiresAt) return null;
+  const diffSec = Math.floor((expiresAt - Date.now()) / 1000);
+  if (diffSec <= 0) return '即将过期';
+  if (diffSec < 60) return `${diffSec}s 后过期`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m 后过期`;
+  const diffHour = Math.floor(diffMin / 60);
+  return `${diffHour}h 后过期`;
+}
+
+const AIRY_NICKNAMES = [
+  '清风',
+  '微光',
+  '流云',
+  '星汐',
+  '晨雾',
+  '青岚',
+  '晴空',
+  '溪月',
+  '浮羽',
+  '初雪',
+];
+
+function hashSeed(input: string): number {
+  let hash = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash = (hash * 31 + input.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash);
+}
+
+/** 借鉴 PairDrop：当设备名缺失或为冰冷主机/IP 时，映射为轻盈中文代号 */
+export function getFriendlyDeviceName(
+  rawName: string | null | undefined,
+  seed: string,
+  platform?: DevicePlatform,
+): string {
+  const trimmed = (rawName ?? '').trim();
+  const isColdName =
+    !trimmed ||
+    /^(DESKTOP|LAPTOP|WIN|PC|HOST|USER)-[A-Z0-9_-]+$/i.test(trimmed) ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(trimmed) ||
+    trimmed.toLowerCase() === 'unknown';
+  if (!isColdName) {
+    return trimmed;
+  }
+  const alias = AIRY_NICKNAMES[hashSeed(seed || trimmed || 'qdrop') % AIRY_NICKNAMES.length];
+  if (platform) {
+    return `${alias} · ${getPlatformLabel(platform)}`;
+  }
+  return alias;
+}
+
+export function extractUrlHost(url: string): string {
+  try {
+    const u = new URL(url.trim());
+    return u.hostname;
+  } catch {
+    return url.trim().slice(0, 32);
+  }
+}

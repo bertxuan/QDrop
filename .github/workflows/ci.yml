@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+      - dev
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Typecheck, Core Tests & Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ubuntu-core-checks
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build mobile-web (embedded web-dist)
+        run: pnpm --filter @qdrop/mobile-web build
+
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Run qdrop-core unit & integration tests
+        run: cargo test -p qdrop-core
+
+      - name: Audit Cargo.lock for forbidden TLS/OpenSSL crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -nE '^name = "(openssl|openssl-sys|openssl-src|native-tls|boring|boring-sys)"$' Cargo.lock; then
+            echo "::error::Cargo.lock contains forbidden OpenSSL / native-tls / boring dependency!"
+            exit 1
+          fi
+          echo "Cargo.lock audit passed: zero openssl / native-tls / boring dependencies."
+
+  desktop-compile:
+    name: Desktop Compile (${{ matrix.os }})
+    needs: checks
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-check-${{ matrix.os }}
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build mobile-web (embedded web-dist)
+        run: pnpm --filter @qdrop/mobile-web build
+
+      - name: Build desktop frontend
+        run: pnpm --filter @qdrop/desktop build
+
+      - name: Check Rust workspace compilation
+        run: cargo check --workspace
