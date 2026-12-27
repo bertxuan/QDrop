@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - dev
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -61,16 +62,10 @@ jobs:
           fi
           echo "Cargo.lock audit passed: zero openssl / native-tls / boring dependencies."
 
-  desktop-compile:
-    name: Desktop Compile (${{ matrix.os }})
+  desktop-compile-windows:
+    name: Desktop Compile (Windows)
     needs: checks
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - windows-latest
-          - macos-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,7 +85,46 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: desktop-check-${{ matrix.os }}
+          shared-key: desktop-check-windows-latest
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build mobile-web (embedded web-dist)
+        run: pnpm --filter @qdrop/mobile-web build
+
+      - name: Build desktop frontend
+        run: pnpm --filter @qdrop/desktop build
+
+      - name: Check Rust workspace compilation
+        run: cargo check --workspace
+
+  desktop-compile-macos:
+    name: Desktop Compile (macOS)
+    needs: checks
+    # 仅在 PR 或手动触发时跑 macOS CI，避免 push dev/main/v* 时与 Release 争抢免费 macOS 机位
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-check-macos-latest
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
