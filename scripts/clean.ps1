@@ -3,8 +3,12 @@
     QDrop 安全清理构建缓存脚本（兼容 Windows PowerShell 5.1）
 .DESCRIPTION
     默认仅清理前端 dist 与 web-dist（保留 web-dist 目录及说明占位文件）。
+    传入 -DebugOnly 时仅清理 target\debug\ 释放编译缓存（不动 target\release\，
+    因此不触发快捷方式指向保护，并输出 MB/GB 空间统计）。
     传入 -Cargo 或 -All 准备清理 target/ 前，会检测开始菜单/桌面/任务栏固定 QDrop.lnk
     是否指向 target\release\ 下的二进制文件，防止误删导致快捷方式失效。
+.PARAMETER DebugOnly
+    仅清理 Cargo debug 编译缓存目录 target\debug\，不动 target\release\ 与前端产物。
 .PARAMETER Cargo
     同时清理 Cargo 构建目录 target\。
 .PARAMETER All
@@ -14,6 +18,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
+    [switch]$DebugOnly,
     [switch]$All,
     [switch]$Cargo,
     [switch]$Force
@@ -26,7 +31,67 @@ $cleanCargo = $Cargo -or $All
 $desktopDist = Join-Path $repoRoot 'apps\desktop\dist'
 $webDist = Join-Path $repoRoot 'crates\qdrop-core\web-dist'
 $targetDir = Join-Path $repoRoot 'target'
+$targetDebugDir = Join-Path $targetDir 'debug'
 $releaseOutDir = Join-Path $repoRoot 'release-out'
+
+function Format-ByteSize {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) {
+        return ('{0:N2} GB' -f ($Bytes / 1GB))
+    }
+    return ('{0:N2} MB' -f ($Bytes / 1MB))
+}
+
+function Get-DirectoryStats {
+    param([string]$DirPath)
+    if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) {
+        return [PSCustomObject]@{
+            Bytes = [long]0
+            Files = 0
+        }
+    }
+    [long]$totalBytes = 0
+    [int]$fileCount = 0
+    Get-ChildItem -LiteralPath $DirPath -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
+        $totalBytes += [long]$_.Length
+        $fileCount++
+    }
+    return [PSCustomObject]@{
+        Bytes = $totalBytes
+        Files = $fileCount
+    }
+}
+
+if ($DebugOnly) {
+    if ($Cargo -or $All) {
+        Write-Host '[错误] -DebugOnly 不能与 -Cargo 或 -All 同时使用，请单独执行。' -ForegroundColor Red
+        exit 1
+    }
+
+    if (-not (Test-Path -LiteralPath $targetDebugDir -PathType Container)) {
+        Write-Host ("[跳过] 不存在: {0}" -f $targetDebugDir) -ForegroundColor DarkGray
+        Write-Host '释放空间统计: 0.00 MB（0 个文件）' -ForegroundColor Cyan
+        Write-Host ''
+        Write-Host '清理流程完成。' -ForegroundColor Green
+        exit 0
+    }
+
+    $stats = Get-DirectoryStats -DirPath $targetDebugDir
+    $sizeText = Format-ByteSize -Bytes $stats.Bytes
+
+    if ($PSCmdlet.ShouldProcess($targetDebugDir, ("删除 Cargo debug 编译缓存（预计释放 {0}，共 {1} 个文件）" -f $sizeText, $stats.Files))) {
+        Remove-Item -LiteralPath $targetDebugDir -Recurse -Force
+        Write-Host ("[OK] 已清理: {0}" -f $targetDebugDir) -ForegroundColor Green
+        Write-Host ("实际释放空间: {0}（{1} 个文件）" -f $sizeText, $stats.Files) -ForegroundColor Cyan
+    } else {
+        Write-Host ("[预览] 将清理: {0}" -f $targetDebugDir) -ForegroundColor Yellow
+        Write-Host ("预计可释放空间: {0}（{1} 个文件）" -f $sizeText, $stats.Files) -ForegroundColor Cyan
+    }
+
+    Write-Host ''
+    Write-Host '清理流程完成。' -ForegroundColor Green
+    exit 0
+}
 
 function Get-ShortcutInfo {
     param([string]$ShortcutPath)

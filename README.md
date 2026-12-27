@@ -89,11 +89,16 @@ QDrop-Next/
 │   ├── mobile-web/          # React 19 + Tailwind CSS v4 零安装扫码 H5 / PWA 房间
 │   └── shared-types/        # 前后端共享 TypeScript 类型与 Tauri IPC 契约定义
 ├── scripts/                 # PowerShell 5.1 兼容的自动化开发、质检、图标生成、快捷方式与打包脚本
+├── CHANGELOG.md             # 版本变更日志（Keep a Changelog）
 └── docs/
     ├── DESIGN_SYSTEM.md     # 亮 / 暗双主题与玻璃拟态设计系统规范
+    ├── ENGINEERING_NOTES.md # 真机踩坑与跨端架构备忘录
     ├── PROTOCOL.md          # HTTP REST / WebSocket / 鉴权与跨层协议契约
     └── images/              # README 展示截图
 ```
+
+> [!TIP]
+> 延伸文档：[CHANGELOG.md](CHANGELOG.md) · [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) · [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) · [docs/PROTOCOL.md](docs/PROTOCOL.md)
 
 ---
 

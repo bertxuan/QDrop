@@ -21,6 +21,9 @@
     "release:portable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -SkipTests -PortableOnly",
     "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-shortcut.ps1",
     "clean:web": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean.ps1",
-    "clean:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean.ps1 -All"
+    "clean:debug": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean.ps1 -DebugOnly",
+    "clean:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean.ps1 -All",
+    "check:privacy": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/privacy-check.ps1",
+    "bump": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bump-version.ps1"
   }
 }
