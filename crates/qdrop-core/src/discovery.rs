@@ -1,6 +1,7 @@
 //! 局域网 mDNS 设备发现（`_qdrop._tcp.local.`）与节点直传（纯 Rust）。
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -17,6 +18,35 @@ use crate::types::{
 use crate::{QDropError, CORE_VERSION};
 
 pub const MDNS_SERVICE_TYPE: &str = "_qdrop._tcp.local.";
+
+/// 判断 mDNS 发现的节点 IP 是否为真实私网 LAN（RFC1918 / ULA `fc00::/7`）或 Tailscale CGNAT（`100.64.0.0/10`）。
+/// 严格过滤公网 IP、loopback（`127.0.0.0/8` / `::1`）、link-local（`169.254.0.0/16` / `fe80::/10`）、未指定与组播地址。
+pub fn is_safe_peer_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_safe_peer_ip(IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            // 仅接受 ULA fc00::/7，拒绝 link-local fe80::/10 与公网地址
+            (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
 
 /// 局域网节点发现回调。
 pub type PeerDiscoveredCallback = Arc<dyn Fn(PeerDevice) + Send + Sync>;
@@ -123,15 +153,18 @@ impl DiscoveryService {
                                     if peer_id == my_id {
                                         continue;
                                     }
+                                    let peer_port = info.get_port();
+                                    if peer_port == 0 {
+                                        continue;
+                                    }
                                     let Some(ip) = info
                                         .get_addresses_v4()
                                         .into_iter()
-                                        .next()
+                                        .find(|a| is_safe_peer_ip(IpAddr::V4(**a)))
                                         .map(|a| a.to_string())
                                     else {
                                         continue;
                                     };
-                                    let peer_port = info.get_port();
                                     let name = props
                                         .get_property_val_str("name")
                                         .unwrap_or_else(|| info.get_hostname())
@@ -260,6 +293,7 @@ pub async fn send_items_to_peer(
     on_progress: ProgressCallback,
 ) -> Result<Vec<TransferProgressEvent>, QDropError> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(300))
         .build()
@@ -345,89 +379,92 @@ pub async fn send_items_to_peer(
                     }
                 })
         } else if let Some(path) = maybe_path {
-            let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| QDropError::Io(e))?;
-            let mime = item
-                .file_meta
-                .as_ref()
-                .map(|m| m.mime_type.clone())
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+            async {
+                let file = tokio::fs::File::open(&path)
+                    .await
+                    .map_err(|e| format!("打开本地文件失败: {}", e))?;
+                let mime = item
+                    .file_meta
+                    .as_ref()
+                    .map(|m| m.mime_type.clone())
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
 
-            let stream = ReaderStream::with_capacity(file, 64 * 1024);
-            let on_prog = on_progress.clone();
-            let tid = transfer_id.clone();
-            let iid = Some(item.id.clone());
-            let fname = file_name.clone();
-            let pid = peer.id.clone();
-            let pname = peer.name.clone();
-            let mut sent_bytes: u64 = 0;
-            let mut last_emit = started_at;
+                let stream = ReaderStream::with_capacity(file, 64 * 1024);
+                let on_prog = on_progress.clone();
+                let tid = transfer_id.clone();
+                let iid = Some(item.id.clone());
+                let fname = file_name.clone();
+                let pid = peer.id.clone();
+                let pname = peer.name.clone();
+                let mut sent_bytes: u64 = 0;
+                let mut last_emit = started_at;
 
-            let monitored_stream = stream.map(move |chunk| {
-                if let Ok(ref bytes) = chunk {
-                    sent_bytes += bytes.len() as u64;
-                    let now = now_millis();
-                    if now - last_emit >= 100 || sent_bytes >= total_bytes {
-                        last_emit = now;
-                        let elapsed = ((now - started_at).max(1) as f64) / 1000.0;
-                        let speed = (sent_bytes as f64 / elapsed) as u64;
-                        let percent = if total_bytes > 0 {
-                            ((sent_bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
-                        } else {
-                            0.0
-                        };
-                        on_prog(TransferProgressEvent {
-                            transfer_id: tid.clone(),
-                            item_id: iid.clone(),
-                            file_name: fname.clone(),
-                            direction: TransferDirection::PeerSend,
-                            status: TransferStatus::Active,
-                            bytes_transferred: sent_bytes,
-                            total_bytes,
-                            speed_bytes_per_sec: speed,
-                            progress_percent: percent,
-                            eta_secs: if speed > 0 && total_bytes > sent_bytes {
-                                Some((total_bytes - sent_bytes) / speed)
+                let monitored_stream = stream.map(move |chunk| {
+                    if let Ok(ref bytes) = chunk {
+                        sent_bytes += bytes.len() as u64;
+                        let now = now_millis();
+                        if now - last_emit >= 100 || sent_bytes >= total_bytes {
+                            last_emit = now;
+                            let elapsed = ((now - started_at).max(1) as f64) / 1000.0;
+                            let speed = (sent_bytes as f64 / elapsed) as u64;
+                            let percent = if total_bytes > 0 {
+                                ((sent_bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
                             } else {
-                                None
-                            },
-                            client_id: Some(pid.clone()),
-                            device_name: Some(pname.clone()),
-                            error: None,
-                            updated_at: now,
-                        });
+                                0.0
+                            };
+                            on_prog(TransferProgressEvent {
+                                transfer_id: tid.clone(),
+                                item_id: iid.clone(),
+                                file_name: fname.clone(),
+                                direction: TransferDirection::PeerSend,
+                                status: TransferStatus::Active,
+                                bytes_transferred: sent_bytes,
+                                total_bytes,
+                                speed_bytes_per_sec: speed,
+                                progress_percent: percent,
+                                eta_secs: if speed > 0 && total_bytes > sent_bytes {
+                                    Some((total_bytes - sent_bytes) / speed)
+                                } else {
+                                    None
+                                },
+                                client_id: Some(pid.clone()),
+                                device_name: Some(pname.clone()),
+                                error: None,
+                                updated_at: now,
+                            });
+                        }
                     }
-                }
-                chunk
-            });
+                    chunk
+                });
 
-            let part = reqwest::multipart::Part::stream_with_length(
-                reqwest::Body::wrap_stream(monitored_stream),
-                total_bytes,
-            )
-            .file_name(file_name.clone())
-            .mime_str(&mime)
-            .map_err(|e| QDropError::Internal(format!("构造 MIME 失败: {}", e)))?;
+                let part = reqwest::multipart::Part::stream_with_length(
+                    reqwest::Body::wrap_stream(monitored_stream),
+                    total_bytes,
+                )
+                .file_name(file_name.clone())
+                .mime_str(&mime)
+                .map_err(|e| format!("构造 MIME 失败: {}", e))?;
 
-            let form = reqwest::multipart::Form::new()
-                .text("deviceName", sender_device_name.to_string())
-                .part("file", part);
+                let form = reqwest::multipart::Form::new()
+                    .text("deviceName", sender_device_name.to_string())
+                    .part("file", part);
 
-            client
-                .post(format!("{}/api/peer/drop", base))
-                .header("X-QDrop-Peer-Id", sender_peer_id)
-                .multipart(form)
-                .send()
-                .await
-                .map_err(|e| format!("转发文件失败: {}", e))
-                .and_then(|resp| {
-                    if resp.status().is_success() {
-                        Ok(())
-                    } else {
-                        Err(format!("对端返回 HTTP {}", resp.status()))
-                    }
-                })
+                client
+                    .post(format!("{}/api/peer/drop", base))
+                    .header("X-QDrop-Peer-Id", sender_peer_id)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(|e| format!("转发文件失败: {}", e))
+                    .and_then(|resp| {
+                        if resp.status().is_success() {
+                            Ok(())
+                        } else {
+                            Err(format!("对端返回 HTTP {}", resp.status()))
+                        }
+                    })
+            }
+            .await
         } else {
             Err("条目缺少本地文件源".to_string())
         };

@@ -209,10 +209,16 @@ pub fn detect_mime(file_name: &str, hint: Option<&str>) -> String {
             "txt" | "log" => return "text/plain; charset=utf-8".to_string(),
             "json" => return "application/json; charset=utf-8".to_string(),
             "csv" => return "text/csv; charset=utf-8".to_string(),
+            "jpg" | "jpeg" | "jfif" | "pjpeg" | "pjp" => return "image/jpeg".to_string(),
+            "png" => return "image/png".to_string(),
+            "gif" => return "image/gif".to_string(),
+            "bmp" => return "image/bmp".to_string(),
             "webp" => return "image/webp".to_string(),
             "heic" => return "image/heic".to_string(),
             "heif" => return "image/heif".to_string(),
             "avif" => return "image/avif".to_string(),
+            "ico" => return "image/x-icon".to_string(),
+            "tif" | "tiff" => return "image/tiff".to_string(),
             "svg" | "svgz" => return "image/svg+xml".to_string(),
             "mp4" | "m4v" => return "video/mp4".to_string(),
             "mov" => return "video/quicktime".to_string(),
@@ -250,7 +256,8 @@ pub fn classify_item_kind(file_name: &str, mime: &str) -> ItemKind {
         }
         if matches!(
             ext.as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "heic" | "heif" | "avif"
+            "jpg" | "jpeg" | "jfif" | "pjpeg" | "pjp" | "png" | "gif" | "webp" | "bmp" | "svg"
+                | "svgz" | "heic" | "heif" | "avif" | "ico" | "tif" | "tiff"
         ) {
             return ItemKind::Image;
         }
@@ -298,8 +305,8 @@ pub fn is_active_dangerous_type(file_name: &str, mime: &str) -> bool {
     if let Some(ext) = extension_of(file_name) {
         if matches!(
             ext.as_str(),
-            "html" | "htm" | "xhtml" | "svg" | "svgz" | "xml" | "xsl" | "js" | "mjs" | "cjs"
-                | "swf" | "mht" | "mhtml"
+            "html" | "htm" | "xhtml" | "svg" | "svgz" | "xml" | "xsl" | "xslt" | "mathml"
+                | "js" | "mjs" | "cjs" | "swf" | "mht" | "mhtml"
         ) {
             return true;
         }
@@ -310,16 +317,12 @@ pub fn is_active_dangerous_type(file_name: &str, mime: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    matches!(
-        essence.as_str(),
-        "text/html"
-            | "application/xhtml+xml"
-            | "image/svg+xml"
-            | "text/xml"
-            | "application/xml"
-            | "text/javascript"
-            | "application/javascript"
-    )
+    essence.ends_with("+xml")
+        || essence.contains("html")
+        || essence.contains("xml")
+        || essence.contains("xsl")
+        || essence.contains("script")
+        || essence == "multipart/x-mixed-replace"
 }
 
 /// 判断文件是否支持浏览器安全内联预览。
@@ -347,9 +350,11 @@ pub fn is_inline_previewable(file_name: &str, mime: &str) -> bool {
     if let Some(ext) = extension_of(file_name) {
         return matches!(
             ext.as_str(),
-            "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "ini" | "log" | "csv"
-                | "rs" | "ts" | "tsx" | "kt" | "java" | "py" | "ets" | "c" | "cpp" | "h" | "go"
-                | "css" | "sh" | "ps1" | "sql"
+            "jpg" | "jpeg" | "jfif" | "pjpeg" | "pjp" | "png" | "gif" | "webp" | "bmp" | "heic"
+                | "heif" | "avif" | "ico" | "tif" | "tiff"
+                | "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "ini" | "log"
+                | "csv" | "rs" | "ts" | "tsx" | "kt" | "java" | "py" | "ets" | "c" | "cpp" | "h"
+                | "go" | "css" | "sh" | "ps1" | "sql"
         );
     }
     false
@@ -496,4 +501,74 @@ pub fn allocate_unique_timestamped_path_with_ts(
     };
     let fallback_path = dir.join(&fallback_name);
     (fallback_name, fallback_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_image_mimes_and_inline_previewable() {
+        let cases = [
+            ("photo.jpg", "image/jpeg"),
+            ("photo.JPEG", "image/jpeg"),
+            ("photo.jfif", "image/jpeg"),
+            ("pic.png", "image/png"),
+            ("anim.webp", "image/webp"),
+            ("meme.gif", "image/gif"),
+            ("raw.bmp", "image/bmp"),
+            ("ios.heic", "image/heic"),
+            ("ios.heif", "image/heif"),
+            ("next.avif", "image/avif"),
+            ("favicon.ico", "image/x-icon"),
+            ("scan.tif", "image/tiff"),
+            ("scan.tiff", "image/tiff"),
+        ];
+
+        for (name, expected_mime) in cases {
+            assert_eq!(
+                detect_mime(name, None),
+                expected_mime,
+                "unexpected mime for {}",
+                name
+            );
+            assert_eq!(
+                detect_mime(name, Some("application/octet-stream")),
+                expected_mime,
+                "should override octet-stream hint for {}",
+                name
+            );
+            assert_eq!(
+                classify_item_kind(name, "application/octet-stream"),
+                ItemKind::Image,
+                "should classify {} as image",
+                name
+            );
+            assert!(
+                is_inline_previewable(name, expected_mime),
+                "{} should be inline previewable",
+                name
+            );
+            assert!(
+                is_inline_previewable(name, "application/octet-stream"),
+                "{} should remain inline previewable even with fallback mime",
+                name
+            );
+            assert!(
+                !is_active_dangerous_type(name, expected_mime),
+                "{} must not be marked dangerous",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_svg_stays_non_inline_for_xss_safety() {
+        for name in ["vector.svg", "vector.SVG", "vector.svgz"] {
+            assert_eq!(detect_mime(name, None), "image/svg+xml");
+            assert!(is_active_dangerous_type(name, "image/svg+xml"));
+            assert!(!is_inline_previewable(name, "image/svg+xml"));
+            assert!(!is_inline_previewable(name, "application/octet-stream"));
+        }
+    }
 }

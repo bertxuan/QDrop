@@ -17,7 +17,7 @@ use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State,
 };
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -30,7 +30,9 @@ use tokio_util::io::ReaderStream;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::engine::{QDropEngine, ThumbFlight, ThumbResult, THUMB_WIDTH_BUCKETS, WsConnectionAuth};
+use crate::engine::{
+    QDropEngine, ThumbFlight, ThumbPayload, ThumbResult, THUMB_WIDTH_BUCKETS, WsConnectionAuth,
+};
 use crate::sanitize::{
     allocate_unique_timestamped_path, build_content_disposition, constant_time_eq,
     generate_short_id, generate_token, is_active_dangerous_type, is_inline_previewable,
@@ -50,6 +52,18 @@ const COOKIE_PIN_SESSION_NAME: &str = "qdrop_pin_session";
 const UPLOAD_CHUNK_NOTIFY_INTERVAL_MS: i64 = 80;
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const MAX_THUMB_DIMENSION: u32 = 24_000;
+const MAX_THUMB_PIXELS: u64 = 64_000_000;
+const MAX_MULTIPART_META_FIELD_BYTES: usize = 4096;
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+const THUMB_PASSTHROUGH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const THUMB_PASSTHROUGH_SLACK_MAX_BYTES: u64 = 1024 * 1024;
+const THUMB_PASSTHROUGH_HD_MIN_TARGET_WIDTH: u32 = 720;
+const THUMB_PASSTHROUGH_HD_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const THUMB_PASSTHROUGH_HD_MAX_WIDTH: u32 = 2560;
+const THUMB_PASSTHROUGH_HD_MAX_HEIGHT: u32 = 4096;
+const THUMB_JPEG_QUALITY: u8 = 88;
+const THUMB_CACHE_VERSION: &str = "v2";
+const THUMB_ETAG_PREFIX: &str = "th2";
 const THUMB_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 const STATIC_IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
@@ -338,9 +352,6 @@ fn check_auth(
                 "需要有效的访问令牌",
             ));
         }
-    } else if let Some(qt) = query_tok {
-        set_token_cookie = Some(qt.to_string());
-        matched_token = Some(qt.to_string());
     }
 
     let pin_verified = if !sec.require_pin || is_host_session {
@@ -765,6 +776,86 @@ impl Drop for CommitGuard {
     }
 }
 
+/// 安全读取 multipart 非文件元数据字段（限制最大字节数，超限或未知字段流式丢弃以防 OOM）。
+async fn read_bounded_field_text(
+    field: &mut axum::extract::multipart::Field<'_>,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut overflowed = false;
+    while let Ok(Some(chunk)) = field.chunk().await {
+        if overflowed {
+            continue;
+        }
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            overflowed = true;
+            buf.clear();
+            continue;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if overflowed {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+/// 原子提交 `.part` 文件至目标目录，使用 `hard_link` 防并发同名覆盖，
+/// 在不支持硬链接的文件系统上回退至碰撞检测 `rename`。
+async fn commit_part_file_no_overwrite(
+    part_path: &std::path::Path,
+    target_dir: &std::path::Path,
+    safe_name: &str,
+) -> std::io::Result<PathBuf> {
+    let mut attempt = 0u32;
+    loop {
+        let (_name, candidate) = allocate_unique_timestamped_path(target_dir, safe_name);
+        match tokio::fs::hard_link(part_path, &candidate).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(err);
+            }
+            Err(_) => {
+                let mut r_attempt = 0u32;
+                let mut final_dest = candidate;
+                while final_dest.exists() && r_attempt < 64 {
+                    let (_, next) = allocate_unique_timestamped_path(target_dir, safe_name);
+                    final_dest = next;
+                    r_attempt += 1;
+                }
+                tokio::fs::rename(part_path, &final_dest).await?;
+                return Ok(final_dest);
+            }
+        }
+    }
+}
+
+/// 将已落盘文件迁移到托管区 `data_dir/files`（用于 `singleUse` 在文件字段先于标志位到达时确保可真删除）。
+async fn move_file_to_managed_dir(
+    src_path: &std::path::Path,
+    managed_dir: &std::path::Path,
+    safe_name: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(managed_dir)?;
+    let dest = commit_part_file_no_overwrite(src_path, managed_dir, safe_name).await;
+    if let Ok(path) = dest {
+        return Ok(path);
+    }
+    // 跨盘 EXDEV 时回退 copy + remove
+    let (_name, fallback) = allocate_unique_timestamped_path(managed_dir, safe_name);
+    tokio::fs::copy(src_path, &fallback).await?;
+    let _ = tokio::fs::remove_file(src_path).await;
+    Ok(fallback)
+}
+
 /// 共享真流式 multipart 上传落盘逻辑（供 `/api/upload` 与 `/api/peer/drop` 共用）。
 async fn ingest_multipart_upload(
     engine: &QDropEngine,
@@ -772,6 +863,7 @@ async fn ingest_multipart_upload(
     mut multipart: Multipart,
     direction: TransferDirection,
     default_sender_device: &str,
+    override_client_id: Option<String>,
 ) -> Result<Vec<crate::types::RoomItem>, Response> {
     let content_length_hint = headers
         .get(header::CONTENT_LENGTH)
@@ -779,6 +871,8 @@ async fn ingest_multipart_upload(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
+    let default_single_use = engine.security_config().default_single_use;
+    let managed_files_dir = engine.storage().files_dir().to_path_buf();
     let mut client_id: Option<String> = None;
     let mut device_name: Option<String> = None;
     let mut ttl_secs: Option<u64> = None;
@@ -798,39 +892,65 @@ async fn ingest_multipart_upload(
         let field_name = field.name().unwrap_or("").to_string();
         let raw_file_name = field.file_name().map(str::to_string);
 
-        // 非文件字段：元信息
+        // 非文件字段：白名单 + 4KB 上限安全读入，未知或超限字段流式丢弃防 OOM
         if raw_file_name.is_none() && field_name != "file" {
-            let text_val = field.text().await.unwrap_or_default();
             match field_name.as_str() {
                 "clientId" | "client_id" => {
-                    if !text_val.trim().is_empty() {
-                        client_id = Some(text_val.trim().to_string());
+                    if let Some(text_val) =
+                        read_bounded_field_text(&mut field, MAX_MULTIPART_META_FIELD_BYTES).await
+                    {
+                        if !text_val.trim().is_empty() {
+                            client_id = Some(text_val.trim().to_string());
+                        }
                     }
                 }
                 "deviceName" | "device_name" => {
-                    if !text_val.trim().is_empty() {
-                        device_name = Some(text_val.trim().to_string());
+                    if let Some(text_val) =
+                        read_bounded_field_text(&mut field, MAX_MULTIPART_META_FIELD_BYTES).await
+                    {
+                        if !text_val.trim().is_empty() {
+                            device_name = Some(text_val.trim().to_string());
+                        }
                     }
                 }
                 "ttlSecs" | "ttl_secs" => {
-                    ttl_secs = text_val.trim().parse::<u64>().ok();
+                    if let Some(text_val) =
+                        read_bounded_field_text(&mut field, MAX_MULTIPART_META_FIELD_BYTES).await
+                    {
+                        ttl_secs = text_val.trim().parse::<u64>().ok();
+                    }
                 }
                 "singleUse" | "single_use" => {
-                    let v = text_val.trim().to_ascii_lowercase();
-                    single_use = Some(v == "true" || v == "1" || v == "yes");
+                    if let Some(text_val) =
+                        read_bounded_field_text(&mut field, MAX_MULTIPART_META_FIELD_BYTES).await
+                    {
+                        let v = text_val.trim().to_ascii_lowercase();
+                        single_use = Some(v == "true" || v == "1" || v == "yes");
+                    }
                 }
-                _ => {}
+                _ => {
+                    // 未知字段流式丢弃，绝不无上限读取到内存
+                    while let Ok(Some(_)) = field.chunk().await {}
+                }
             }
             continue;
         }
 
-        // 文件流字段：真流式落盘到目标下载目录内的 .part 临时文件（确保同盘原子重命名，无跨盘 EXDEV）
+        // 文件流字段：阅后即焚优先落入托管区 data_dir/files 以便销毁时真删磁盘文件；
+        // 普通文件落入目标下载目录。临时文件使用专属短名 .qdrop-{short_id}.part 防 MAX_PATH 与误删第三方 .part。
         let safe_name = sanitize_file_name(raw_file_name.as_deref().unwrap_or("upload.bin"));
         let mime_hint = field.content_type().map(str::to_string);
-        let target_dir = engine.resolve_download_dir();
-        let (final_name, mut final_path) =
-            allocate_unique_timestamped_path(&target_dir, &safe_name);
-        let part_path = target_dir.join(format!(".{}_{}.part", generate_short_id(), final_name));
+        let target_dir = if single_use.unwrap_or(default_single_use) {
+            let _ = std::fs::create_dir_all(&managed_files_dir);
+            managed_files_dir.clone()
+        } else {
+            engine.resolve_download_dir()
+        };
+        let part_path = target_dir.join(format!(
+            "{}{}.part",
+            crate::storage::QDROP_PART_PREFIX,
+            generate_short_id()
+        ));
 
         let mut part_guard = TempPartGuard::new(part_path.clone());
         let raw_file = match tokio::fs::File::create(&part_path).await {
@@ -850,6 +970,7 @@ async fn ingest_multipart_upload(
         let mut last_notify_ms = now_millis();
         let mut hasher = Sha256::new();
         let mut written: u64 = 0;
+        let progress_cid = override_client_id.clone().or_else(|| client_id.clone());
 
         engine.broadcast_progress(TransferProgressEvent {
             transfer_id: transfer_id.clone(),
@@ -862,7 +983,7 @@ async fn ingest_multipart_upload(
             speed_bytes_per_sec: 0,
             progress_percent: 0.0,
             eta_secs: None,
-            client_id: client_id.clone(),
+            client_id: progress_cid.clone(),
             device_name: device_name.clone(),
             error: None,
             updated_at: last_notify_ms,
@@ -905,7 +1026,7 @@ async fn ingest_multipart_upload(
                             } else {
                                 None
                             },
-                            client_id: client_id.clone(),
+                            client_id: progress_cid.clone(),
                             device_name: device_name.clone(),
                             error: None,
                             updated_at: now,
@@ -933,7 +1054,7 @@ async fn ingest_multipart_upload(
                 speed_bytes_per_sec: 0,
                 progress_percent: 0.0,
                 eta_secs: None,
-                client_id,
+                client_id: progress_cid,
                 device_name,
                 error: Some(err_msg.clone()),
                 updated_at: now_millis(),
@@ -959,18 +1080,17 @@ async fn ingest_multipart_upload(
         }
         drop(file);
 
-        // 原子重命名为最终时间戳文件名（若并发同毫秒冲突则重新分配不覆盖路径）
-        if final_path.exists() {
-            let (_, retry_path) = allocate_unique_timestamped_path(&target_dir, &safe_name);
-            final_path = retry_path;
-        }
-        if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-            return Err(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                format!("提交上传文件失败: {}", err),
-            ));
-        }
+        // 原子非覆盖提交为最终时间戳文件名
+        let final_path = match commit_part_file_no_overwrite(&part_path, &target_dir, &safe_name).await {
+            Ok(p) => p,
+            Err(err) => {
+                return Err(api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("提交上传文件失败: {}", err),
+                ));
+            }
+        };
         part_guard.commit();
 
         let sha256_hex = hex::encode(hasher.finalize());
@@ -996,11 +1116,26 @@ async fn ingest_multipart_upload(
     }
 
     let sender_device = device_name.unwrap_or_else(|| default_sender_device.to_string());
-    let sender_cid = client_id.clone().unwrap_or_else(generate_short_id);
+    let sender_cid = override_client_id
+        .clone()
+        .or_else(|| client_id.clone())
+        .unwrap_or_else(generate_short_id);
+    let progress_cid = override_client_id.or(client_id);
+    let eff_single_use = single_use.unwrap_or(default_single_use);
     let mut created_items = Vec::with_capacity(staged.files.len());
     let mut commit_guard = staged.into_commit_guard(engine.clone());
 
-    while let Some(sf) = commit_guard.pop_next() {
+    while let Some(mut sf) = commit_guard.pop_next() {
+        // 若 multipart 中 file 字段先于 singleUse=true 到达，迁移至托管区确保自毁真删磁盘文件
+        if eff_single_use && !sf.storage_path.starts_with(&managed_files_dir) {
+            if let Ok(moved) =
+                move_file_to_managed_dir(&sf.storage_path, &managed_files_dir, &sf.original_name)
+                    .await
+            {
+                sf.storage_path = moved;
+                commit_guard.in_flight_path = Some(sf.storage_path.clone());
+            }
+        }
         let item = engine
             .register_uploaded_file_async(
                 sf.storage_path,
@@ -1035,7 +1170,7 @@ async fn ingest_multipart_upload(
             speed_bytes_per_sec: speed,
             progress_percent: 100.0,
             eta_secs: Some(0),
-            client_id: client_id.clone(),
+            client_id: progress_cid.clone(),
             device_name: Some(sender_device.clone()),
             error: None,
             updated_at: now_millis(),
@@ -1049,7 +1184,7 @@ async fn ingest_multipart_upload(
     Ok(created_items)
 }
 
-/// 真流式 `POST /api/upload`：边收边写 `.part` 临时文件 + 计算 SHA-256 + 节流进度广播 + 原子 rename。
+/// 真流式 `POST /api/upload`：边收边写 `.qdrop-*.part` 临时文件 + 计算 SHA-256 + 节流进度广播 + 原子提交。
 async fn api_upload(
     State(engine): State<QDropEngine>,
     headers: HeaderMap,
@@ -1068,7 +1203,16 @@ async fn api_upload(
         Err(resp) => return resp,
     };
 
-    match ingest_multipart_upload(&engine, &headers, multipart, TransferDirection::Upload, "网页端设备").await {
+    match ingest_multipart_upload(
+        &engine,
+        &headers,
+        multipart,
+        TransferDirection::Upload,
+        "网页端设备",
+        None,
+    )
+    .await
+    {
         Ok(created_items) => attach_token_cookie(
             (StatusCode::CREATED, Json(created_items)).into_response(),
             auth.set_token_cookie,
@@ -1191,8 +1335,8 @@ impl Drop for TrackedFileReader {
     fn drop(&mut self) {
         // 先显式关闭/释放文件句柄，确保 Windows 下删除文件无占用冲突
         drop(self.inner.take());
-        if self.eof_reached {
-            if let Some(ctx) = self.finish.take() {
+        if let Some(ctx) = self.finish.take() {
+            if self.eof_reached {
                 if ctx.should_count || ctx.should_self_destruct {
                     tokio::spawn(async move {
                         if ctx.should_count {
@@ -1203,6 +1347,9 @@ impl Drop for TrackedFileReader {
                         }
                     });
                 }
+            } else if ctx.should_self_destruct {
+                // 未到达 EOF 即断连，释放阅后即焚认领允许重新下载
+                ctx.engine.release_single_use_claim(&ctx.item_id);
             }
         }
     }
@@ -1210,10 +1357,12 @@ impl Drop for TrackedFileReader {
 
 async fn api_get_file(
     State(engine): State<QDropEngine>,
+    method: Method,
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<FileQuery>,
 ) -> Response {
+    let is_head = method == Method::HEAD;
     let auth = match check_auth(
         &engine,
         &headers,
@@ -1255,16 +1404,14 @@ async fn api_get_file(
     let force_download = matches!(q.download.as_deref(), Some("1") | Some("true"));
     let want_view = matches!(q.view.as_deref(), Some("1") | Some("true"));
     let dangerous = is_active_dangerous_type(&file_meta.file_name, &file_meta.mime_type);
+    let previewable =
+        !dangerous && is_inline_previewable(&file_meta.file_name, &file_meta.mime_type);
 
-    // 决定 Content-Disposition 与安全 MIME（HTML/SVG 无 ?download=1 时强制安全处置防 XSS）
-    let (disposition, add_sandbox_csp) = if force_download {
-        ("attachment", false)
-    } else if dangerous {
-        ("attachment", true)
-    } else if want_view || is_inline_previewable(&file_meta.file_name, &file_meta.mime_type) {
+    // 仅白名单且非危险类型允许 inline；?view=1 对非白名单同样强制 attachment + sandbox CSP 防同源 XSS
+    let (disposition, add_sandbox_csp) = if !force_download && previewable {
         ("inline", false)
     } else {
-        ("attachment", false)
+        ("attachment", true)
     };
 
     let content_disp = build_content_disposition(disposition, &file_meta.file_name);
@@ -1273,9 +1420,10 @@ async fn api_get_file(
         _ => format!("\"{}-{}-{}\"", item.id, total_len, mtime_ms),
     };
 
-    // 检查 HTTP Range 请求头与非阅后即焚全量请求的 If-None-Match (304)
+    // 检查 HTTP Range 请求头与非阅后即焚、非强制下载全量请求的 If-None-Match (304)
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     if !item.single_use
+        && !force_download
         && range_header.is_none()
         && etag_matches(
             headers
@@ -1303,7 +1451,8 @@ async fn api_get_file(
     let (status, start, end, is_complete_delivery) = if let Some(rh) = range_header {
         match parse_byte_range(rh, total_len) {
             Some(ParsedRange::Satisfiable { start, end }) => {
-                let complete = end == total_len.saturating_sub(1);
+                // 仅当非 HEAD 且覆盖完整区间 [0, total_len - 1] 才视为完整交付（杜绝 Safari 末字节探测误烧）
+                let complete = !is_head && start == 0 && end == total_len.saturating_sub(1);
                 (StatusCode::PARTIAL_CONTENT, start, end, complete)
             }
             Some(ParsedRange::Unsatisfiable) => {
@@ -1315,10 +1464,10 @@ async fn api_get_file(
                     .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 return attach_token_cookie(resp, auth.set_token_cookie);
             }
-            None => (StatusCode::OK, 0, total_len.saturating_sub(1), true),
+            None => (StatusCode::OK, 0, total_len.saturating_sub(1), !is_head),
         }
     } else {
-        (StatusCode::OK, 0, total_len.saturating_sub(1), true)
+        (StatusCode::OK, 0, total_len.saturating_sub(1), !is_head)
     };
 
     let serve_len = if total_len == 0 {
@@ -1327,7 +1476,7 @@ async fn api_get_file(
         end - start + 1
     };
 
-    if start > 0 {
+    if start > 0 && !is_head {
         if let Err(_) = file.seek(std::io::SeekFrom::Start(start)).await {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1337,16 +1486,27 @@ async fn api_get_file(
         }
     }
 
-    // 仅在完整下载（非 ?view=1 预览、非局部 Range 探测）且读到 EOF 时计数 / 触发 singleUse 自毁
-    let should_count = is_complete_delivery && !want_view && (force_download || status == StatusCode::OK);
+    // 仅在非 HEAD、完整交付（非 ?view=1 预览、非局部 Range 探测）时计数 / 原子认领并触发 singleUse 自毁
+    let should_count =
+        !is_head && is_complete_delivery && !want_view && (force_download || status == StatusCode::OK);
     let should_self_destruct = should_count && item.single_use;
 
-    let body = if serve_len == 0 {
-        if should_count {
-            engine.increment_download_count(&id);
-        }
-        if should_self_destruct {
-            let _ = engine.remove_item(&id, "singleUse");
+    if should_self_destruct && !engine.claim_single_use_delivery(&id) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "SINGLE_USE_CLAIMED",
+            "该阅后即焚文件正在被下载或已销毁",
+        );
+    }
+
+    let body = if is_head || serve_len == 0 {
+        if !is_head && serve_len == 0 {
+            if should_count {
+                engine.increment_download_count(&id);
+            }
+            if should_self_destruct {
+                let _ = engine.remove_item(&id, "singleUse");
+            }
         }
         Body::empty()
     } else {
@@ -1379,7 +1539,16 @@ async fn api_get_file(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if let Ok(hv) = HeaderValue::from_str(&etag) {
+    if item.single_use {
+        // 阅后即焚一律禁缓存且绝不下发 ETag
+        rh.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else if force_download {
+        // 强制下载发 no-store 且跳过 304，但保留 ETag 兼容大文件 If-Range 续传
+        rh.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            rh.insert(header::ETAG, hv);
+        }
+    } else if let Ok(hv) = HeaderValue::from_str(&etag) {
         rh.insert(header::ETAG, hv);
     }
     if let Ok(hv) = HeaderValue::from_str(&content_disp) {
@@ -1411,7 +1580,82 @@ pub fn quantize_thumb_width(raw: u32) -> u32 {
             return b;
         }
     }
-    *THUMB_WIDTH_BUCKETS.last().unwrap_or(&1024)
+    *THUMB_WIDTH_BUCKETS.last().unwrap_or(&1440)
+}
+
+/// 浏览器原生可安全展示的原图透传 MIME 映射（严格排除 bmp/svg/tiff/ico）。
+fn safe_passthrough_content_type(format: image::ImageFormat) -> Option<&'static str> {
+    match format {
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// 判断是否应直接无损透传原图，避免小/中体积文字截图经有损 JPEG 二次压缩变糊。
+fn should_passthrough_original(
+    format: Option<image::ImageFormat>,
+    src_len: u64,
+    orig_w: u32,
+    orig_h: u32,
+    target_width: u32,
+) -> Option<&'static str> {
+    let ct = safe_passthrough_content_type(format?)?;
+    // 高清档位（w >= 720）：覆盖所有手机高清截屏与 2K 桌面截屏，零损耗原样透传
+    if target_width >= THUMB_PASSTHROUGH_HD_MIN_TARGET_WIDTH
+        && src_len <= THUMB_PASSTHROUGH_HD_MAX_BYTES
+        && orig_w <= THUMB_PASSTHROUGH_HD_MAX_WIDTH
+        && orig_h <= THUMB_PASSTHROUGH_HD_MAX_HEIGHT
+    {
+        return Some(ct);
+    }
+    let max_h = (target_width as u64).saturating_mul(2);
+    let h_ok = (orig_h as u64) <= max_h;
+    if !h_ok {
+        return None;
+    }
+    let exact_fit = orig_w <= target_width && src_len <= THUMB_PASSTHROUGH_MAX_BYTES;
+    // 截图略大于档位（如 1183px vs 1024px，差距 <= 1.25x 且体积 <= 1MB）也直接无损透传
+    let slack_fit = (orig_w as u64).saturating_mul(4) <= (target_width as u64).saturating_mul(5)
+        && src_len <= THUMB_PASSTHROUGH_SLACK_MAX_BYTES;
+    if exact_fit || slack_fit {
+        Some(ct)
+    } else {
+        None
+    }
+}
+
+/// 计算高质量缩略图目标尺寸：按目标宽度适配，长边受 `min(width * 2, 2400)` 约束，绝不放大原图。
+fn compute_thumb_target_size(orig_w: u32, orig_h: u32, target_width: u32) -> (u32, u32) {
+    let max_long = target_width.saturating_mul(2).min(2400).max(target_width);
+    let scale_w = target_width as f64 / orig_w as f64;
+    let orig_long = orig_w.max(orig_h) as f64;
+    let scale_long = max_long as f64 / orig_long;
+    let scale = scale_w.min(scale_long).min(1.0);
+    let tw = ((orig_w as f64 * scale).round() as u32).clamp(1, orig_w);
+    let th = ((orig_h as f64 * scale).round() as u32).clamp(1, orig_h);
+    (tw, th)
+}
+
+/// 将任意色彩空间图像转换为 Rgb8；带透明通道时与白底做 alpha-blend，避免黑底或编码失败。
+fn flatten_to_rgb8(img: image::DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.into_rgb8();
+    }
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as u32;
+        let inv = 255 - a;
+        let r = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+        let g = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+        let b = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+        out.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
+    out
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1455,20 +1699,31 @@ async fn api_get_thumb(
         return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "源文件不存在");
     };
 
-    let width = quantize_thumb_width(q.w.unwrap_or(360));
+    let is_single_use = item.single_use;
+    // 阅后即焚图片强制限定为 <= 320 的小缩略图预览，禁透传原图与禁持久化缓存
+    let width = if is_single_use {
+        quantize_thumb_width(q.w.unwrap_or(320)).min(320)
+    } else {
+        quantize_thumb_width(q.w.unwrap_or(360))
+    };
     let Ok(src_meta) = tokio::fs::metadata(&src_path).await else {
         return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "源文件不存在");
     };
     let src_len = src_meta.len();
     let src_mtime_ms = metadata_mtime_ms(&src_meta);
-    let etag = format!("\"th-{}-{}-{}-{}\"", id, width, src_len, src_mtime_ms);
+    let etag = format!(
+        "\"{}-{}-{}-{}-{}\"",
+        THUMB_ETAG_PREFIX, id, width, src_len, src_mtime_ms
+    );
 
-    if etag_matches(
-        headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok()),
-        &etag,
-    ) {
+    if !is_single_use
+        && etag_matches(
+            headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok()),
+            &etag,
+        )
+    {
         let resp = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::CACHE_CONTROL, THUMB_CACHE_CONTROL)
@@ -1479,120 +1734,202 @@ async fn api_get_thumb(
         return attach_token_cookie(resp, auth.set_token_cookie);
     }
 
-    let cache_path = engine
-        .storage()
-        .thumbs_dir()
-        .join(format!("{}_{}_{}_{}.jpg", id, width, src_len, src_mtime_ms));
+    let cache_path = engine.storage().thumbs_dir().join(format!(
+        "{}_{}_{}_{}_{}.jpg",
+        id, THUMB_CACHE_VERSION, width, src_len, src_mtime_ms
+    ));
 
-    let bytes_res: ThumbResult = if let Ok(cached) = tokio::fs::read(&cache_path).await {
-        Ok(cached)
+    let bytes_res: ThumbResult = if !is_single_use {
+        if let Ok(cached) = tokio::fs::read(&cache_path).await {
+            Ok(ThumbPayload {
+                bytes: cached,
+                content_type: "image/jpeg",
+            })
+        } else {
+            generate_thumb_with_singleflight(&engine, &id, width, src_len, src_mtime_ms, &src_path, &cache_path, true).await
+        }
     } else {
-        match engine.acquire_thumb_flight(&id, width, src_len, src_mtime_ms) {
-            ThumbFlight::Leader(flight_guard, slot) => {
-                // 解耦后台解码任务与 Leader 请求生命周期：即使 Leader 断连取消，
-                // 后台任务仍完成写盘与填入共享结果槽，杜绝双倍解码与 400/422 放大为 500。
-                let engine_bg = engine.clone();
-                let slot_bg = Arc::clone(&slot);
-                let src_clone = src_path.clone();
-                let cache_clone = cache_path.clone();
-                let id_bg = id.clone();
-                tokio::spawn(async move {
-                    let _flight_guard = flight_guard;
+        generate_thumb_with_singleflight(&engine, &id, width, src_len, src_mtime_ms, &src_path, &cache_path, false).await
+    };
+
+    match bytes_res {
+        Ok(payload) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, payload.content_type)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+            if is_single_use {
+                builder = builder.header(header::CACHE_CONTROL, "no-store");
+            } else {
+                builder = builder
+                    .header(header::CACHE_CONTROL, THUMB_CACHE_CONTROL)
+                    .header(header::ETAG, etag.as_str());
+            }
+            let resp = builder.body(Body::from(payload.bytes)).unwrap();
+            attach_token_cookie(resp, auth.set_token_cookie)
+        }
+        Err((status, code, msg)) => api_error(status, code, msg),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_thumb_with_singleflight(
+    engine: &QDropEngine,
+    id: &str,
+    width: u32,
+    src_len: u64,
+    src_mtime_ms: u128,
+    src_path: &std::path::Path,
+    cache_path: &std::path::Path,
+    allow_cache_and_passthrough: bool,
+) -> ThumbResult {
+    match engine.acquire_thumb_flight(id, width, src_len, src_mtime_ms) {
+        ThumbFlight::Leader(flight_guard, slot) => {
+            // 解耦后台解码任务与 Leader 请求生命周期：即使 Leader 断连取消，
+            // 后台任务仍完成写盘与填入共享结果槽，杜绝双倍解码与 400/422 放大为 500。
+            let engine_bg = engine.clone();
+            let slot_bg = Arc::clone(&slot);
+            let src_clone = src_path.to_path_buf();
+            let cache_clone = cache_path.to_path_buf();
+            let id_bg = id.to_string();
+            tokio::spawn(async move {
+                let _flight_guard = flight_guard;
+                if allow_cache_and_passthrough {
                     if let Ok(cached) = tokio::fs::read(&cache_clone).await {
-                        slot_bg.complete(Ok(cached));
+                        slot_bg.complete(Ok(ThumbPayload {
+                            bytes: cached,
+                            content_type: "image/jpeg",
+                        }));
                         return;
                     }
-                    let permit = match engine_bg.thumb_semaphore().acquire_owned().await {
-                        Ok(p) => p,
-                        Err(_) => {
-                            slot_bg.complete(Err((
+                }
+                let permit = match engine_bg.thumb_semaphore().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        slot_bg.complete(Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "INTERNAL_ERROR",
+                            "缩略图限流器已关闭".to_string(),
+                        )));
+                        return;
+                    }
+                };
+                let tmp_path = engine_bg.storage().thumbs_dir().join(format!(
+                    "{}_{}_{}_{}_{}.{}.tmp",
+                    id_bg,
+                    THUMB_CACHE_VERSION,
+                    width,
+                    src_len,
+                    src_mtime_ms,
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let gen_res = tokio::task::spawn_blocking(move || -> ThumbResult {
+                    let _permit = permit;
+                    let dim_reader = image::ImageReader::open(&src_clone)
+                        .map_err(|e| {
+                            (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "INTERNAL_ERROR",
-                                "缩略图限流器已关闭".to_string(),
-                            )));
-                            return;
-                        }
-                    };
-                    let tmp_path = engine_bg.storage().thumbs_dir().join(format!(
-                        "{}_{}_{}_{}.{}.tmp",
-                        id_bg,
-                        width,
-                        src_len,
-                        src_mtime_ms,
-                        uuid::Uuid::new_v4().simple()
-                    ));
-                    let gen_res = tokio::task::spawn_blocking(move || -> ThumbResult {
-                        let _permit = permit;
-                        let dim_reader = image::ImageReader::open(&src_clone)
-                            .map_err(|e| {
-                                (
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "INTERNAL_ERROR",
-                                    format!("打开图片失败: {}", e),
-                                )
-                            })?
-                            .with_guessed_format()
-                            .map_err(|e| {
-                                (
-                                    StatusCode::BAD_REQUEST,
-                                    "BAD_REQUEST",
-                                    format!("识别图片格式失败: {}", e),
-                                )
-                            })?;
-                        let (orig_w, orig_h) = dim_reader.into_dimensions().map_err(|e| {
+                                format!("打开图片失败: {}", e),
+                            )
+                        })?
+                        .with_guessed_format()
+                        .map_err(|e| {
                             (
                                 StatusCode::BAD_REQUEST,
                                 "BAD_REQUEST",
-                                format!("读取图片尺寸失败: {}", e),
+                                format!("识别图片格式失败: {}", e),
                             )
                         })?;
-                        if orig_w == 0
-                            || orig_h == 0
-                            || orig_w > MAX_THUMB_DIMENSION
-                            || orig_h > MAX_THUMB_DIMENSION
-                        {
-                            return Err((
-                                StatusCode::UNPROCESSABLE_ENTITY,
-                                "IMAGE_TOO_LARGE",
-                                format!("图片尺寸超出缩略图限制 ({}x{})", orig_w, orig_h),
-                            ));
-                        }
+                    let detected_format = dim_reader.format();
+                    let (orig_w, orig_h) = dim_reader.into_dimensions().map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "BAD_REQUEST",
+                            format!("读取图片尺寸失败: {}", e),
+                        )
+                    })?;
+                    let total_pixels = (orig_w as u64).saturating_mul(orig_h as u64);
+                    if orig_w == 0
+                        || orig_h == 0
+                        || orig_w > MAX_THUMB_DIMENSION
+                        || orig_h > MAX_THUMB_DIMENSION
+                        || total_pixels > MAX_THUMB_PIXELS
+                    {
+                        return Err((
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "IMAGE_TOO_LARGE",
+                            format!("图片尺寸超出缩略图限制 ({}x{})", orig_w, orig_h),
+                        ));
+                    }
 
-                        let reader = image::ImageReader::open(&src_clone)
-                            .map_err(|e| {
-                                (
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "INTERNAL_ERROR",
-                                    format!("打开图片失败: {}", e),
-                                )
-                            })?
-                            .with_guessed_format()
-                            .map_err(|e| {
-                                (
-                                    StatusCode::BAD_REQUEST,
-                                    "BAD_REQUEST",
-                                    format!("识别图片格式失败: {}", e),
-                                )
-                            })?;
-                        let img = reader.decode().map_err(|e| {
+                    // 仅非阅后即焚图片允许小/中体积原生格式原图零损透传
+                    if allow_cache_and_passthrough {
+                        if let Some(passthrough_ct) = should_passthrough_original(
+                            detected_format,
+                            src_len,
+                            orig_w,
+                            orig_h,
+                            width,
+                        ) {
+                            if let Ok(raw_bytes) = std::fs::read(&src_clone) {
+                                return Ok(ThumbPayload {
+                                    bytes: raw_bytes,
+                                    content_type: passthrough_ct,
+                                });
+                            }
+                        }
+                    }
+
+                    let mut reader = image::ImageReader::open(&src_clone)
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "INTERNAL_ERROR",
+                                format!("打开图片失败: {}", e),
+                            )
+                        })?
+                        .with_guessed_format()
+                        .map_err(|e| {
                             (
                                 StatusCode::BAD_REQUEST,
                                 "BAD_REQUEST",
-                                format!("解码图片失败: {}", e),
+                                format!("识别图片格式失败: {}", e),
                             )
                         })?;
-                        let thumb = img.thumbnail(width, width);
-                        let mut out = std::io::Cursor::new(Vec::new());
-                        thumb
-                            .write_to(&mut out, image::ImageFormat::Jpeg)
-                            .map_err(|e| {
-                                (
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "INTERNAL_ERROR",
-                                    format!("编码缩略图失败: {}", e),
-                                )
-                            })?;
-                        let data = out.into_inner();
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(MAX_THUMB_DIMENSION);
+                    limits.max_image_height = Some(MAX_THUMB_DIMENSION);
+                    limits.max_alloc = Some(256 * 1024 * 1024);
+                    reader.limits(limits);
+                    let img = reader.decode().map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "BAD_REQUEST",
+                            format!("解码图片失败: {}", e),
+                        )
+                    })?;
+
+                    let (tw, th) = compute_thumb_target_size(orig_w, orig_h, width);
+                    let resized = if tw < orig_w || th < orig_h {
+                        img.resize_exact(tw, th, image::imageops::FilterType::CatmullRom)
+                    } else {
+                        img
+                    };
+                    let rgb = flatten_to_rgb8(resized);
+                    let mut data = Vec::new();
+                    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                        &mut data,
+                        THUMB_JPEG_QUALITY,
+                    );
+                    rgb.write_with_encoder(encoder).map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "INTERNAL_ERROR",
+                            format!("编码缩略图失败: {}", e),
+                        )
+                    })?;
+                    if allow_cache_and_passthrough {
                         if let Err(err) = std::fs::write(&tmp_path, &data) {
                             tracing::warn!("写入缩略图临时文件 {:?} 失败: {}", tmp_path, err);
                             let _ = std::fs::remove_file(&tmp_path);
@@ -1600,38 +1937,26 @@ async fn api_get_thumb(
                             tracing::warn!("重命名缩略图缓存 {:?} 失败: {}", cache_clone, err);
                             let _ = std::fs::remove_file(&tmp_path);
                         }
-                        Ok(data)
+                    }
+                    Ok(ThumbPayload {
+                        bytes: data,
+                        content_type: "image/jpeg",
                     })
-                    .await
-                    .map_err(|e| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "INTERNAL_ERROR",
-                            format!("缩略图线程异常: {}", e),
-                        )
-                    })
-                    .and_then(|r| r);
-                    slot_bg.complete(gen_res);
-                });
-                slot.wait_result().await
-            }
-            ThumbFlight::Follower(slot) => slot.wait_result().await,
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "INTERNAL_ERROR",
+                        format!("缩略图线程异常: {}", e),
+                    )
+                })
+                .and_then(|r| r);
+                slot_bg.complete(gen_res);
+            });
+            slot.wait_result().await
         }
-    };
-
-    match bytes_res {
-        Ok(data) => {
-            let resp = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "image/jpeg")
-                .header(header::CACHE_CONTROL, THUMB_CACHE_CONTROL)
-                .header(header::ETAG, etag.as_str())
-                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .body(Body::from(data))
-                .unwrap();
-            attach_token_cookie(resp, auth.set_token_cookie)
-        }
-        Err((status, code, msg)) => api_error(status, code, msg),
+        ThumbFlight::Follower(slot) => slot.wait_result().await,
     }
 }
 
@@ -1983,6 +2308,13 @@ async fn api_peer_drop(
             "当前房间为只读模式",
         );
     }
+    if sec.require_pin {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "PIN_REQUIRED",
+            "目标设备已启用 PIN 保护，暂不接受免密雷达直传",
+        );
+    }
 
     let peer_id = match headers
         .get("x-qdrop-peer-id")
@@ -2028,6 +2360,7 @@ async fn api_peer_drop(
             multipart,
             TransferDirection::PeerReceive,
             &format!("局域网节点 ({})", sock_addr.ip()),
+            Some(peer_id),
         )
         .await
         {
@@ -2189,7 +2522,7 @@ async fn handle_ws_connection(
     let mut epoch_rx = engine.subscribe_auth_epoch();
 
     let now = now_millis();
-    engine.add_client(crate::types::ConnectedClient {
+    let conn_id = engine.register_client(crate::types::ConnectedClient {
         client_id: client_id.clone(),
         device_name: device_name.clone(),
         platform,
@@ -2204,17 +2537,23 @@ async fn handle_ws_connection(
     let snapshot = WsServerEvent::RoomSnapshot(engine.room_snapshot_payload());
     if let Ok(text) = serde_json::to_string(&snapshot) {
         if sender.send(Message::Text(text.into())).await.is_err() {
-            engine.remove_client(&client_id);
+            engine.remove_client_if_matches(&client_id, conn_id);
             return;
         }
     }
 
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(25));
     heartbeat.tick().await; // 跳过立即触发的首个 tick
+    let mut last_seen = Instant::now();
 
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
+                if last_seen.elapsed() > WS_IDLE_TIMEOUT {
+                    tracing::debug!("WS 客户端 {} 超过 {:?} 无响应，主动断开", client_id, WS_IDLE_TIMEOUT);
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
                 let ping = WsServerEvent::Ping(PingPongPayload { ts: now_millis() });
                 if let Ok(text) = serde_json::to_string(&ping) {
                     if sender.send(Message::Text(text.into())).await.is_err() {
@@ -2254,13 +2593,22 @@ async fn handle_ws_connection(
                             }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!("WS 客户端 {} 广播积压跳过 {} 条事件，补发 RoomSnapshot", client_id, skipped);
+                        let snap = WsServerEvent::RoomSnapshot(engine.room_snapshot_payload());
+                        if let Ok(text) = serde_json::to_string(&snap) {
+                            if sender.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(raw))) => {
+                        last_seen = Instant::now();
                         engine.touch_client(&client_id);
                         let Ok(client_ev) = serde_json::from_str::<WsClientEvent>(&raw) else {
                             let err = WsServerEvent::Error(ApiErrorBody {
@@ -2361,22 +2709,42 @@ async fn handle_ws_connection(
                                 let _ = engine.add_text_item(req, false, client_id.clone());
                             }
                             WsClientEvent::UpdateDeviceName(payload) => {
+                                if let Err((code, msg)) = engine.revalidate_ws_auth(&conn_auth) {
+                                    let err = WsServerEvent::Error(ApiErrorBody {
+                                        code: code.to_string(),
+                                        message: msg.to_string(),
+                                    });
+                                    if let Ok(t) = serde_json::to_string(&err) {
+                                        let _ = sender.send(Message::Text(t.into())).await;
+                                    }
+                                    let _ = sender.send(Message::Close(None)).await;
+                                    break;
+                                }
                                 engine.update_client_name(&client_id, &payload.device_name);
                             }
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
+                        last_seen = Instant::now();
+                        engine.touch_client(&client_id);
                         let _ = sender.send(Message::Pong(data)).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_seen = Instant::now();
+                        engine.touch_client(&client_id);
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
+                        engine.touch_client(&client_id);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
-                    _ => {}
                 }
             }
         }
     }
 
-    engine.remove_client(&client_id);
+    engine.remove_client_if_matches(&client_id, conn_id);
 }
 
 // ============================================================================

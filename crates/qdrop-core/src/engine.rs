@@ -41,15 +41,22 @@ const PIN_MAX_FAILS: u32 = 5;
 const PIN_LOCK_DURATION: Duration = Duration::from_secs(60);
 const IGNORED_DIR_NAMES: &[&str] = &[".git", "node_modules", "target"];
 const STREAM_BUF_SIZE: usize = 256 * 1024;
-pub(crate) const THUMB_WIDTH_BUCKETS: &[u32] = &[240, 360, 480, 720, 1024];
+pub(crate) const THUMB_WIDTH_BUCKETS: &[u32] = &[320, 480, 720, 1024, 1440];
 const THUMB_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const THUMB_CACHE_MAX_AGE_SECS: u64 = 7 * 86400;
 
 /// 缩略图单飞缓存键：`(item_id, width, src_len, src_mtime_ms)`。
 pub(crate) type ThumbCacheKey = (String, u32, u64, u128);
 
+/// 缩略图响应载荷（支持原图无损透传以保留原始格式与文字锐利度）。
+#[derive(Debug, Clone)]
+pub(crate) struct ThumbPayload {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) content_type: &'static str,
+}
+
 /// 缩略图单飞共享结果类型。
-pub(crate) type ThumbResult = Result<Vec<u8>, (axum::http::StatusCode, &'static str, String)>;
+pub(crate) type ThumbResult = Result<ThumbPayload, (axum::http::StatusCode, &'static str, String)>;
 
 /// 缩略图单飞共享结果槽：Leader 与所有 Follower 共同等待同一结果，
 /// 解耦单个 HTTP 请求取消与后台解码任务，杜绝 400/422 放大为 500 与双倍解码。
@@ -230,8 +237,10 @@ struct MutableState {
     interfaces: Vec<NetworkInterfaceInfo>,
     items: Vec<RoomItem>,
     stored_paths: HashMap<String, PathBuf>,
+    claimed_single_use: HashSet<String>,
     collab: CollabDocState,
     clients: HashMap<String, ConnectedClient>,
+    client_conn_ids: HashMap<String, u64>,
     transfers: HashMap<String, TransferProgressEvent>,
     security: RoomSecurityConfig,
     settings: AppSettings,
@@ -265,6 +274,7 @@ struct EngineInner {
     discovery: RwLock<DiscoveryService>,
     server_task: RwLock<Option<JoinHandle<()>>>,
     ttl_started: AtomicBool,
+    next_ws_conn_id: AtomicU64,
     auth_epoch: AtomicU64,
     auth_epoch_tx: watch::Sender<u64>,
     pin_limiter: Mutex<PinRateLimiter>,
@@ -371,6 +381,7 @@ impl QDropEngine {
             discovery: RwLock::new(DiscoveryService::disabled(room_id)),
             server_task: RwLock::new(None),
             ttl_started: AtomicBool::new(false),
+            next_ws_conn_id: AtomicU64::new(0),
             auth_epoch: AtomicU64::new(0),
             auth_epoch_tx,
             pin_limiter: Mutex::new(PinRateLimiter::default()),
@@ -385,8 +396,10 @@ impl QDropEngine {
                 interfaces,
                 items: Vec::new(),
                 stored_paths: HashMap::new(),
+                claimed_single_use: HashSet::new(),
                 collab: CollabDocState::default(),
                 clients: HashMap::new(),
+                client_conn_ids: HashMap::new(),
                 transfers: HashMap::new(),
                 security,
                 settings,
@@ -633,7 +646,8 @@ impl QDropEngine {
         let target_dir = self.resolve_download_dir();
         let (mut file_name, mut final_path) =
             allocate_unique_timestamped_path(&target_dir, "QDrop_bundle.zip");
-        let part_path = target_dir.join(format!(".{}_{}.part", generate_short_id(), file_name));
+        let part_path =
+            target_dir.join(format!("{}{}.part", storage::QDROP_PART_PREFIX, generate_short_id()));
 
         let mut part_guard = TempPartGuard::new(part_path.clone());
         let file = tokio::fs::File::create(&part_path).await?;
@@ -1231,6 +1245,7 @@ impl QDropEngine {
             if st.items.len() == before {
                 return Ok(false);
             }
+            st.claimed_single_use.remove(id);
             st.stored_paths.remove(id)
         };
 
@@ -1255,6 +1270,7 @@ impl QDropEngine {
             let ids: Vec<String> = st.items.iter().map(|it| it.id.clone()).collect();
             let paths: Vec<PathBuf> = st.stored_paths.drain().map(|(_, p)| p).collect();
             st.items.clear();
+            st.claimed_single_use.clear();
             if !keep_collab {
                 st.collab = CollabDocState::default();
             }
@@ -1287,6 +1303,27 @@ impl QDropEngine {
         if updated {
             self.emit_state_changed();
         }
+    }
+
+    /// 原子认领阅后即焚文件的完整传输资格，杜绝并发双下载同一条目。
+    /// 仅当条目仍存在、未过期、`single_use == true` 且未被其他完整传输占用时返回 `true`。
+    pub(crate) fn claim_single_use_delivery(&self, id: &str) -> bool {
+        let now = now_millis();
+        let mut st = self.write_state();
+        let valid = st.items.iter().any(|it| {
+            it.id == id
+                && it.single_use
+                && it.expires_at.map(|exp| exp > now).unwrap_or(true)
+        });
+        if !valid {
+            return false;
+        }
+        st.claimed_single_use.insert(id.to_string())
+    }
+
+    /// 释放未到达 EOF 即中断的阅后即焚传输认领，允许客户端重新下载。
+    pub(crate) fn release_single_use_claim(&self, id: &str) {
+        self.write_state().claimed_single_use.remove(id);
     }
 
     fn cleanup_managed_file(&self, path: &Path) {
@@ -1655,19 +1692,26 @@ impl QDropEngine {
         list
     }
 
-    pub(crate) fn add_client(&self, client: ConnectedClient) {
+    pub(crate) fn register_client(&self, client: ConnectedClient) -> u64 {
+        let conn_id = self.inner.next_ws_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
         let clients = {
             let mut st = self.write_state();
+            st.client_conn_ids.insert(client.client_id.clone(), conn_id);
             st.clients.insert(client.client_id.clone(), client);
             st.clients.values().cloned().collect::<Vec<_>>()
         };
         self.broadcast_ws(WsServerEvent::ClientsUpdated(clients));
         self.emit_state_changed();
+        conn_id
     }
 
-    pub(crate) fn remove_client(&self, client_id: &str) {
+    pub(crate) fn remove_client_if_matches(&self, client_id: &str, conn_id: u64) {
         let clients = {
             let mut st = self.write_state();
+            if st.client_conn_ids.get(client_id).copied() != Some(conn_id) {
+                return;
+            }
+            st.client_conn_ids.remove(client_id);
             st.clients.remove(client_id);
             st.clients.values().cloned().collect::<Vec<_>>()
         };
@@ -1682,14 +1726,14 @@ impl QDropEngine {
     }
 
     pub(crate) fn update_client_name(&self, client_id: &str, name: &str) {
-        let trimmed = name.trim();
+        let trimmed: String = name.trim().chars().take(64).collect();
         if trimmed.is_empty() {
             return;
         }
         let clients = {
             let mut st = self.write_state();
             if let Some(c) = st.clients.get_mut(client_id) {
-                c.device_name = trimmed.to_string();
+                c.device_name = trimmed;
                 c.last_active_at = now_millis();
             }
             st.clients.values().cloned().collect::<Vec<_>>()

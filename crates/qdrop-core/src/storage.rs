@@ -457,17 +457,26 @@ fn enum_from_json_str<T: serde::de::DeserializeOwned>(s: &str, fallback: T) -> T
     serde_json::from_str(&quoted).unwrap_or(fallback)
 }
 
-/// 清理指定目录下异常退出残留的 `*.part` 临时上传文件（绝不触碰普通用户文件）。
+/// QDrop 专属临时上传文件名前缀（短名防 Windows MAX_PATH，且避免误删其他软件的 .part 文件）。
+pub const QDROP_PART_PREFIX: &str = ".qdrop-";
+
+/// 清理指定目录下异常退出残留的 `.qdrop-*.part` 临时上传文件（绝不触碰第三方 `.part` 或普通用户文件）。
 pub fn cleanup_stale_part_files(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            let is_part = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("part"))
+            if !p.is_file() {
+                continue;
+            }
+            let is_qdrop_part = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.starts_with(QDROP_PART_PREFIX) && lower.ends_with(".part")
+                })
                 .unwrap_or(false);
-            if is_part && p.is_file() {
+            if is_qdrop_part {
                 if let Err(err) = std::fs::remove_file(&p) {
                     tracing::warn!("清理遗留临时上传文件 {:?} 失败: {}", p, err);
                 } else {

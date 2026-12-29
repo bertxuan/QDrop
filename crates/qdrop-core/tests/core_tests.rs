@@ -630,25 +630,28 @@ async fn test_single_use_and_thumb_generation() {
 
     let client = reqwest::Client::new();
     let thumb_resp = client
-        .get(format!("{}/thumbs/{}?w=128&t={}", base, id, tok))
+        .get(format!("{}/thumbs/{}?w=1024&t={}", base, id, tok))
         .send()
         .await
         .unwrap();
     assert_eq!(thumb_resp.status(), 200);
+    // 阅后即焚图片禁止无损原图透传与长缓存：强制缩放 <= 320 JPEG + no-store + 无 ETag
     assert_eq!(thumb_resp.headers().get("content-type").unwrap(), "image/jpeg");
     assert_eq!(
         thumb_resp.headers().get("cache-control").unwrap(),
-        "private, max-age=31536000, immutable"
+        "no-store"
     );
-    assert!(thumb_resp.headers().get("etag").is_some());
+    assert!(
+        thumb_resp.headers().get("etag").is_none(),
+        "阅后即焚缩略图不得下发 ETag"
+    );
     assert_eq!(
         thumb_resp.headers().get("referrer-policy").unwrap(),
         "no-referrer"
     );
     let thumb_bytes = thumb_resp.bytes().await.unwrap();
     let decoded = image::load_from_memory(&thumb_bytes).unwrap();
-    // 宽度已量化至 240 档
-    assert!(decoded.width() <= 240 && decoded.height() <= 240);
+    assert_eq!((decoded.width(), decoded.height()), (320, 160));
 
     // 2. 单次下载自毁（但绝不删除桌面原文件）
     let dl = client
@@ -735,9 +738,10 @@ async fn test_upload_hap_and_png_meta_and_thumb() {
         .await
         .unwrap();
     assert_eq!(thumb_resp.status(), 200);
-    assert_eq!(thumb_resp.headers().get("content-type").unwrap(), "image/jpeg");
+    // 160x100 小 PNG 在 w=320 下直接无损透传原图
+    assert_eq!(thumb_resp.headers().get("content-type").unwrap(), "image/png");
     let decoded = image::load_from_memory(&thumb_resp.bytes().await.unwrap()).unwrap();
-    assert!(decoded.width() > 0 && decoded.height() > 0);
+    assert_eq!((decoded.width(), decoded.height()), (160, 100));
 
     // 校验 .hap 按扩展名归类为简洁安装包类别 ItemKind::Package
     let hap_item = items
@@ -1479,10 +1483,12 @@ async fn test_upload_uses_custom_download_dir_and_clear_room_keeps_user_files() 
     );
     drop(sandbox_engine);
 
-    // 在自定义下载目录预先放置一个残留 .part 文件和一个普通用户文件
-    let stale_part = custom_dl.join(".deadbeef_old.png.part");
+    // 在自定义下载目录预先放置一个 QDrop 专属残留 .qdrop-*.part、一个第三方 .part 和一个普通用户文件
+    let stale_part = custom_dl.join(".qdrop-deadbeef.part");
+    let third_party_part = custom_dl.join("firefox_download.part");
     let existing_user_file = custom_dl.join("用户原有文件.txt");
     std::fs::write(&stale_part, b"partial").unwrap();
+    std::fs::write(&third_party_part, b"other-app-partial").unwrap();
     std::fs::write(&existing_user_file, b"keep-me").unwrap();
 
     // 预写 settings.json 指向独立 custom_download_dir
@@ -1498,7 +1504,8 @@ async fn test_upload_uses_custom_download_dir_and_clear_room_keeps_user_files() 
 
     let engine = QDropEngine::new(Some(tmp_data.path().to_path_buf())).unwrap();
     assert_eq!(engine.resolve_download_dir(), custom_dl);
-    assert!(!stale_part.exists(), "启动时应清理 downloadDir 中残留的 .part 文件");
+    assert!(!stale_part.exists(), "启动时应清理 downloadDir 中残留的 .qdrop-*.part 文件");
+    assert!(third_party_part.exists(), "启动清理绝不可误删第三方软件的 .part 文件");
     assert!(existing_user_file.exists(), "启动清理绝不可删除普通用户文件");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1690,7 +1697,8 @@ async fn test_thumb_immutable_etag_304_and_concurrent_singleflight() {
     let tok = engine.security_config().token;
 
     let img_path = tmp.path().join("concurrent.png");
-    let img = image::RgbaImage::from_pixel(512, 384, image::Rgba([45, 160, 240, 255]));
+    // 尺寸超过 480 * 1.25 = 600，确保 w=360（量化至 480 档）走完整的单飞缩放与 JPEG 编码缓存路径
+    let img = image::RgbaImage::from_pixel(1024, 768, image::Rgba([45, 160, 240, 255]));
     img.save(&img_path).unwrap();
 
     let added = engine.add_local_files(vec![img_path], None, None).unwrap();
@@ -1814,25 +1822,27 @@ async fn test_file_etag_304_respects_single_use() {
     assert_eq!(r_range.status(), 206);
     assert_eq!(r_range.bytes().await.unwrap().as_ref(), b"normal");
 
-    // 2. 阅后即焚文件：即使传 ?view=1 + 匹配 ETag 也绝不能返回 304
+    // 2. 阅后即焚文件：一律发 Cache-Control: no-store 且绝不下发 ETag，也不返回 304
     let su_view = client
         .get(format!("{}/files/{}?view=1&t={}", base, once.id, tok))
         .send()
         .await
         .unwrap();
     assert_eq!(su_view.status(), 200);
-    let su_etag = su_view
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
+    assert_eq!(
+        su_view.headers().get("cache-control").unwrap().to_str().unwrap(),
+        "no-store",
+        "阅后即焚文件所有响应必须带 Cache-Control: no-store"
+    );
+    assert!(
+        su_view.headers().get("etag").is_none(),
+        "阅后即焚文件绝不得下发 ETag"
+    );
     let _ = su_view.bytes().await.unwrap();
 
     let su_retry = client
         .get(format!("{}/files/{}?view=1&t={}", base, once.id, tok))
-        .header("If-None-Match", &su_etag)
+        .header("If-None-Match", "*")
         .send()
         .await
         .unwrap();
@@ -2147,4 +2157,873 @@ fn test_prune_thumbs_dir_preserves_fresh_tmp_files() {
     assert_eq!(removed, 1, "应仅清理超过 120 秒的孤儿 .tmp 文件");
     assert!(fresh_tmp.exists(), "活跃写入中的新鲜 .tmp 文件绝不得被误删");
     assert!(!stale_tmp.exists(), "超龄孤儿 .tmp 文件应被清理");
+}
+
+// ============================================================================
+// Round 17 高清缩略图引擎回归测试 (1440 分档 / 无损透传 / 超宽防压扁 / RGBA 白底)
+// ============================================================================
+
+#[test]
+fn test_quantize_thumb_width_buckets_up_to_1440() {
+    use qdrop_core::server::quantize_thumb_width;
+
+    assert_eq!(quantize_thumb_width(1), 320);
+    assert_eq!(quantize_thumb_width(240), 320);
+    assert_eq!(quantize_thumb_width(320), 320);
+    assert_eq!(quantize_thumb_width(360), 480);
+    assert_eq!(quantize_thumb_width(480), 480);
+    assert_eq!(quantize_thumb_width(720), 720);
+    assert_eq!(quantize_thumb_width(1024), 1024);
+    assert_eq!(quantize_thumb_width(1025), 1440);
+    assert_eq!(quantize_thumb_width(1440), 1440);
+    assert_eq!(quantize_thumb_width(4096), 1440);
+}
+
+#[tokio::test]
+async fn test_file_force_download_bypasses_304_and_sets_no_store() {
+    let (engine, base, tmp) = spawn_test_server().await;
+    let tok = engine.security_config().token;
+
+    let path = tmp.path().join("photo_repeat_dl.png");
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([10, 120, 220]));
+    img.save(&path).unwrap();
+    let orig_bytes = std::fs::read(&path).unwrap();
+
+    let item = engine
+        .add_local_files(vec![path], Some(false), None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. ?view=1 仍正常返回 ETag 并在携带 If-None-Match 时返回 304 Not Modified
+    let view_r1 = client
+        .get(format!("{}/files/{}?view=1&t={}", base, item.id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(view_r1.status(), 200);
+    let view_etag = view_r1
+        .headers()
+        .get("etag")
+        .expect("?view=1 必须返回 ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let _ = view_r1.bytes().await.unwrap();
+
+    let view_304 = client
+        .get(format!("{}/files/{}?view=1&t={}", base, item.id, tok))
+        .header("If-None-Match", &view_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(view_304.status(), 304, "?view=1 命中 If-None-Match 仍应返回 304");
+
+    // 2. ?download=1 即使携带匹配 ETag 也绝不能返回 304，必须返回 200 + attachment + no-store 且非 singleUse 保留 ETag（兼容 If-Range 续传）
+    for flag in ["1", "true"] {
+        let dl = client
+            .get(format!("{}/files/{}?download={}&t={}", base, item.id, flag, tok))
+            .header("If-None-Match", &view_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), 200, "?download={} 携带 If-None-Match 必须返回 200", flag);
+        let disp = dl
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            disp.starts_with("attachment"),
+            "强制下载必须带 Content-Disposition: attachment，实际: {}",
+            disp
+        );
+        assert_eq!(
+            dl.headers()
+                .get("cache-control")
+                .expect("强制下载必须返回 Cache-Control: no-store")
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            dl.headers()
+                .get("etag")
+                .expect("非 singleUse 强制下载应保留 ETag 以兼容大文件 If-Range 续传")
+                .to_str()
+                .unwrap(),
+            view_etag
+        );
+        assert_eq!(dl.bytes().await.unwrap().as_ref(), orig_bytes.as_slice());
+    }
+}
+
+#[tokio::test]
+async fn test_thumb_passthrough_wide_and_rgba_png() {
+    let (engine, base, tmp) = spawn_test_server().await;
+    let tok = engine.security_config().token;
+
+    // 1. 1183x271 文字截图尺寸 PNG：在 w=1024 档位应无损透传原图
+    let shot_path = tmp.path().join("text_shot.png");
+    let shot_img = image::RgbImage::from_pixel(1183, 271, image::Rgb([245, 248, 252]));
+    shot_img.save(&shot_path).unwrap();
+    let orig_shot_bytes = std::fs::read(&shot_path).unwrap();
+
+    // 2. 1080x2400 手机高清截屏 PNG：在 w=720 档位（<=4MB 且 <=2560x4096）应无损透传原图
+    let phone_path = tmp.path().join("phone_shot.png");
+    let phone_img = image::RgbImage::from_pixel(1080, 2400, image::Rgb([240, 244, 250]));
+    phone_img.save(&phone_path).unwrap();
+    let orig_phone_bytes = std::fs::read(&phone_path).unwrap();
+
+    // 3. 2800x560 超宽 PNG（orig_w > 2560）：在 w=1024 档位应按宽度缩放为 1024x205 并写入 v2 JPEG 缓存
+    let wide_path = tmp.path().join("wide_banner.png");
+    let wide_img = image::RgbImage::from_pixel(2800, 560, image::Rgb([30, 120, 220]));
+    wide_img.save(&wide_path).unwrap();
+
+    // 4. 2800x420 RGBA 带全透明像素 PNG（orig_w > 2560）：在 w=1024 档位必须走重新编码并以白底合成（不黑底/不失败）
+    let rgba_path = tmp.path().join("transparent.png");
+    let rgba_img = image::RgbaImage::from_fn(2800, 420, |x, _y| {
+        if x < 1400 {
+            image::Rgba([0, 0, 0, 0]) // 左半全透明 -> 应合成为纯白
+        } else {
+            image::Rgba([20, 180, 120, 255]) // 右半纯绿青
+        }
+    });
+    rgba_img.save(&rgba_path).unwrap();
+
+    let added = engine
+        .add_local_files(vec![shot_path, phone_path, wide_path, rgba_path], None, None)
+        .unwrap();
+    let shot_id = added[0].id.clone();
+    let phone_id = added[1].id.clone();
+    let wide_id = added[2].id.clone();
+    let rgba_id = added[3].id.clone();
+
+    let client = reqwest::Client::new();
+
+    // 验证 1：1183x271 PNG 无损透传
+    let r_shot = client
+        .get(format!("{}/thumbs/{}?w=1024&t={}", base, shot_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_shot.status(), 200);
+    assert_eq!(
+        r_shot.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/png",
+        "中小体积 PNG 截图应无损透传 image/png"
+    );
+    let shot_etag = r_shot.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    assert!(
+        shot_etag.starts_with("\"th2-"),
+        "缩略图 ETag 应升级为 th2 版本，实际: {}",
+        shot_etag
+    );
+    let shot_bytes = r_shot.bytes().await.unwrap();
+    assert_eq!(shot_bytes.as_ref(), orig_shot_bytes.as_slice(), "透传字节必须与原图完全一致");
+    let shot_cached_count = std::fs::read_dir(engine.storage().thumbs_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{}_", shot_id))
+        })
+        .count();
+    assert_eq!(shot_cached_count, 0, "原图无损透传不应在 thumbs_dir 写入重复缓存文件");
+
+    // 验证 2：1080x2400 手机截屏在 w=720 无损透传；但在 w=320 紧凑胶片档位仍缩放为 JPEG
+    let r_phone_hd = client
+        .get(format!("{}/thumbs/{}?w=720&t={}", base, phone_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_phone_hd.status(), 200);
+    assert_eq!(
+        r_phone_hd.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/png",
+        "1080x2400 手机截屏在 w=720 应无损透传原图"
+    );
+    assert_eq!(
+        r_phone_hd.bytes().await.unwrap().as_ref(),
+        orig_phone_bytes.as_slice(),
+        "1080x2400 手机截屏透传字节必须与原图完全一致"
+    );
+    let phone_hd_cached = std::fs::read_dir(engine.storage().thumbs_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{}_v2_720_", phone_id))
+        })
+        .count();
+    assert_eq!(phone_hd_cached, 0, "手机截屏高清透传不应落盘重复缩略图");
+
+    let r_phone_small = client
+        .get(format!("{}/thumbs/{}?w=320&t={}", base, phone_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_phone_small.status(), 200);
+    assert_eq!(
+        r_phone_small.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/jpeg",
+        "紧凑档位 w=320 仍应缩放为 JPEG"
+    );
+    let phone_small_dec = image::load_from_memory(&r_phone_small.bytes().await.unwrap()).unwrap();
+    assert!(
+        phone_small_dec.width() <= 320 && phone_small_dec.height() <= 640,
+        "w=320 缩放后尺寸应符合紧凑约束，实际: {}x{}",
+        phone_small_dec.width(),
+        phone_small_dec.height()
+    );
+
+    // 验证 3：2800x560 超宽图高质量缩放为 1024x205 且落盘 v2 缓存
+    let r_wide = client
+        .get(format!("{}/thumbs/{}?w=1024&t={}", base, wide_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wide.status(), 200);
+    assert_eq!(
+        r_wide.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/jpeg"
+    );
+    let wide_bytes = r_wide.bytes().await.unwrap();
+    let wide_dec = image::load_from_memory(&wide_bytes).unwrap();
+    assert_eq!(
+        (wide_dec.width(), wide_dec.height()),
+        (1024, 205),
+        "2800x560 超宽图在 w=1024 应缩放为 1024x205"
+    );
+    let has_v2_cache = std::fs::read_dir(engine.storage().thumbs_dir())
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with(&format!("{}_v2_1024_", wide_id)) && n.ends_with(".jpg")
+        });
+    assert!(has_v2_cache, "重编码缩略图应以 _v2_1024_*.jpg 命名缓存");
+
+    // 验证 4：RGBA 透明 PNG 成功生成缩略图且透明区为白底而非黑底
+    let r_rgba = client
+        .get(format!("{}/thumbs/{}?w=1024&t={}", base, rgba_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rgba.status(), 200);
+    assert_eq!(
+        r_rgba.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/jpeg"
+    );
+    let rgba_bytes = r_rgba.bytes().await.unwrap();
+    let rgba_dec = image::load_from_memory(&rgba_bytes).unwrap().to_rgb8();
+    assert_eq!(rgba_dec.width(), 1024);
+    let left_px = rgba_dec.get_pixel(100, rgba_dec.height() / 2);
+    assert!(
+        left_px[0] > 240 && left_px[1] > 240 && left_px[2] > 240,
+        "透明区域与白底 alpha-blend 后应接近纯白，实际 RGB={:?}",
+        left_px.0
+    );
+    let right_px = rgba_dec.get_pixel(900, rgba_dec.height() / 2);
+    assert!(
+        right_px[1] > 140 && right_px[0] < 60,
+        "不透明青绿区域应保持原色，实际 RGB={:?}",
+        right_px.0
+    );
+
+    // 验证 5：删除 wide_id 后，_v2_ 缓存文件应被彻底清理
+    assert!(engine.remove_item(&wide_id, "deleted").unwrap());
+    let leftover = std::fs::read_dir(engine.storage().thumbs_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{}_", wide_id))
+        })
+        .count();
+    assert_eq!(leftover, 0, "删除条目后不应残留 _v2_ 缩略图缓存文件");
+}
+
+// ============================================================================
+// Round 18 核心链路安全与稳定性修复回归测试
+// ============================================================================
+
+#[tokio::test]
+async fn test_xss_view_query_blocks_active_and_non_whitelist_types() {
+    let (engine, base, tmp) = spawn_test_server().await;
+    let tok = engine.security_config().token;
+    let client = reqwest::Client::new();
+
+    // 1. 伪装未知扩展名 + 各类危险 MIME 上传
+    let dangerous_mimes = [
+        ("xslt_evil.foo", "application/xslt+xml"),
+        ("xsl_evil.foo", "text/xsl"),
+        ("wap_evil.foo", "application/vnd.wap.xhtml+xml"),
+        ("math_evil.foo", "application/mathml+xml"),
+        ("rss_evil.foo", "application/rss+xml"),
+        ("mixed_evil.foo", "multipart/x-mixed-replace"),
+        ("script_evil.foo", "application/ecmascript"),
+    ];
+
+    for (fname, mime) in dangerous_mimes {
+        assert!(
+            sanitize::is_active_dangerous_type(fname, mime),
+            "{} ({}) 必须被判定为危险类型",
+            fname,
+            mime
+        );
+        assert!(!sanitize::is_inline_previewable(fname, mime));
+
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(b"<evil/>".to_vec())
+                .file_name(fname)
+                .mime_str(mime)
+                .unwrap(),
+        );
+        let up = client
+            .post(format!("{}/api/upload?t={}", base, tok))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status(), 201);
+        let items: Vec<RoomItem> = up.json().await.unwrap();
+        let id = &items[0].id;
+
+        let resp = client
+            .get(format!("{}/files/{}?view=1&t={}", base, id, tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let disp = resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            disp.starts_with("attachment;"),
+            "{} ({}) 即使带 ?view=1 也必须强制 attachment，实际: {}",
+            fname,
+            mime,
+            disp
+        );
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("sandbox") && csp.contains("default-src 'none'"));
+    }
+
+    // 2. 非白名单扩展名即使 MIME 为 octet-stream，带 ?view=1 也不得 inline
+    let bin_path = tmp.path().join("opaque.xyz");
+    std::fs::write(&bin_path, b"opaque-bytes").unwrap();
+    let bin_item = engine
+        .add_local_files(vec![bin_path], None, None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let bin_resp = client
+        .get(format!("{}/files/{}?view=1&t={}", base, bin_item.id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert!(bin_resp
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("attachment;"));
+    assert!(bin_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("sandbox"));
+
+    // 3. 安全扩展名 (.xslt/.mathml 禁止，.txt 允许 inline)
+    assert!(sanitize::is_active_dangerous_type("a.xslt", "application/octet-stream"));
+    assert!(sanitize::is_active_dangerous_type("a.mathml", "application/octet-stream"));
+    assert!(sanitize::is_active_dangerous_type("a.xhtml", "application/octet-stream"));
+    assert!(sanitize::is_active_dangerous_type("a.xml", "application/octet-stream"));
+
+    let txt_path = tmp.path().join("safe.txt");
+    std::fs::write(&txt_path, b"hello safe text").unwrap();
+    let txt_item = engine
+        .add_local_files(vec![txt_path], None, None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let txt_resp = client
+        .get(format!("{}/files/{}?view=1&t={}", base, txt_item.id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert!(txt_resp
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("inline;"));
+}
+
+#[tokio::test]
+async fn test_peer_drop_blocked_when_pin_enabled_and_preserves_peer_id() {
+    let (engine, base, _tmp) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // 1. 未开启 PIN 时，multipart 直传应成功并写入校验后的 peer_id 作为 sender_client_id
+    let form_ok = reqwest::multipart::Form::new()
+        .text("deviceName", "PeerB")
+        .text("clientId", "spoofed_id")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"peer-bytes".to_vec())
+                .file_name("from_peer.txt")
+                .mime_str("text/plain")
+                .unwrap(),
+        );
+    let r_ok = client
+        .post(format!("{}/api/peer/drop", base))
+        .header("X-QDrop-Peer-Id", "real_peer_id_42")
+        .multipart(form_ok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 201);
+    let items: Vec<RoomItem> = r_ok.json().await.unwrap();
+    assert_eq!(items[0].sender_client_id, "real_peer_id_42");
+
+    // 2. 开启 PIN 保护后，文本与 multipart 分支必须均返回 403 PIN_REQUIRED
+    let mut sec = engine.security_config();
+    sec.require_pin = true;
+    sec.pin = Some("1234".to_string());
+    engine.update_security(sec);
+
+    let r_text_blocked = client
+        .post(format!("{}/api/peer/drop", base))
+        .header("X-QDrop-Peer-Id", "real_peer_id_42")
+        .json(&AddTextRequest {
+            content: "bypass attempt".to_string(),
+            mime_type: None,
+            device_name: Some("PeerB".to_string()),
+            title: None,
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_text_blocked.status(), 403);
+    assert!(r_text_blocked.text().await.unwrap().contains("PIN_REQUIRED"));
+
+    let form_blocked = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"bypass".to_vec())
+            .file_name("bypass.bin")
+            .mime_str("application/octet-stream")
+            .unwrap(),
+    );
+    let r_file_blocked = client
+        .post(format!("{}/api/peer/drop", base))
+        .header("X-QDrop-Peer-Id", "real_peer_id_42")
+        .multipart(form_blocked)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_file_blocked.status(), 403);
+    assert!(r_file_blocked.text().await.unwrap().contains("PIN_REQUIRED"));
+}
+
+#[tokio::test]
+async fn test_single_use_head_tail_range_managed_delete_and_concurrency() {
+    let tmp_data = tempfile::tempdir().unwrap();
+    let tmp_dl = tempfile::tempdir().unwrap();
+    let custom_dl = tmp_dl.path().to_path_buf();
+
+    let custom_settings = AppSettings {
+        download_dir: custom_dl.to_string_lossy().to_string(),
+        ..AppSettings::default()
+    };
+    std::fs::write(
+        tmp_data.path().join("settings.json"),
+        serde_json::to_string_pretty(&custom_settings).unwrap(),
+    )
+    .unwrap();
+
+    let engine = QDropEngine::new(Some(tmp_data.path().to_path_buf())).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = engine.build_router();
+    tokio::spawn(async move {
+        let svc = router.into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, svc).await.unwrap();
+    });
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let tok = engine.security_config().token;
+    let client = reqwest::Client::new();
+
+    // 1. 0 字节阅后即焚上传：落入托管区 data_dir/files；HEAD 绝不误烧；GET 下载后真删磁盘文件
+    let form_empty = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(Vec::new())
+                .file_name("zero.txt")
+                .mime_str("text/plain")
+                .unwrap(),
+        )
+        .text("singleUse", "true"); // 故意放在 file 字段之后，验证迁移逻辑
+    let up_empty = client
+        .post(format!("{}/api/upload?t={}", base, tok))
+        .multipart(form_empty)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_empty.status(), 201);
+    let empty_items: Vec<RoomItem> = up_empty.json().await.unwrap();
+    let empty_id = empty_items[0].id.clone();
+    let empty_path = PathBuf::from(
+        empty_items[0]
+            .file_meta
+            .as_ref()
+            .unwrap()
+            .local_path
+            .as_deref()
+            .unwrap(),
+    );
+    assert!(
+        empty_path.starts_with(engine.storage().files_dir()),
+        "singleUse 上传文件必须落入托管区 data_dir/files，实际: {:?}",
+        empty_path
+    );
+    assert!(empty_path.exists());
+
+    let head_resp = client
+        .head(format!("{}/files/{}?download=1&t={}", base, empty_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), 200);
+    assert_eq!(head_resp.headers().get("cache-control").unwrap(), "no-store");
+    assert!(head_resp.headers().get("etag").is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(engine.get_item(&empty_id).is_some(), "HEAD 请求绝不得误烧 0 字节 singleUse");
+    assert!(empty_path.exists());
+
+    let get_empty = client
+        .get(format!("{}/files/{}?download=1&t={}", base, empty_id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_empty.status(), 200);
+    let _ = get_empty.bytes().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(engine.get_item(&empty_id).is_none());
+    assert!(!empty_path.exists(), "singleUse 自毁后必须真正删除托管区磁盘文件");
+
+    // 2. Safari 末字节探测 Range: bytes=(N-1)-(N-1) 绝不得误烧阅后即焚文件
+    let payload = b"0123456789abcdef".to_vec();
+    let form_su = reqwest::multipart::Form::new()
+        .text("singleUse", "true")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(payload.clone())
+                .file_name("burn_tail.bin")
+                .mime_str("application/octet-stream")
+                .unwrap(),
+        );
+    let up_su = client
+        .post(format!("{}/api/upload?t={}", base, tok))
+        .multipart(form_su)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_su.status(), 201);
+    let su_items: Vec<RoomItem> = up_su.json().await.unwrap();
+    let su_id = su_items[0].id.clone();
+    let su_path = PathBuf::from(
+        su_items[0]
+            .file_meta
+            .as_ref()
+            .unwrap()
+            .local_path
+            .as_deref()
+            .unwrap(),
+    );
+    assert!(su_path.starts_with(engine.storage().files_dir()));
+
+    let tail_probe = client
+        .get(format!("{}/files/{}?download=1&t={}", base, su_id, tok))
+        .header("Range", format!("bytes={}-{}", payload.len() - 1, payload.len() - 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tail_probe.status(), 206);
+    assert_eq!(tail_probe.bytes().await.unwrap().as_ref(), b"f");
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        engine.get_item(&su_id).is_some(),
+        "Safari 末字节 Range 探测不得误烧 singleUse"
+    );
+    assert!(su_path.exists());
+
+    // 3. 并发双读 singleUse：原子认领确保最多 1 个 200，另一个 409/404
+    let mut c_handles = Vec::new();
+    for _ in 0..4 {
+        let c = client.clone();
+        let url = format!("{}/files/{}?download=1&t={}", base, su_id, tok);
+        c_handles.push(tokio::spawn(async move {
+            let r = c.get(url).send().await.unwrap();
+            let status = r.status();
+            let bytes = if status.is_success() {
+                r.bytes().await.unwrap().to_vec()
+            } else {
+                Vec::new()
+            };
+            (status, bytes)
+        }));
+    }
+    let mut ok_count = 0;
+    for h in c_handles {
+        let (st, bytes) = h.await.unwrap();
+        if st == 200 {
+            ok_count += 1;
+            assert_eq!(bytes, payload);
+        } else {
+            assert!(
+                st == 409 || st == 404,
+                "并发抢读 singleUse 失败方必须返回 409 或 404，实际: {}",
+                st
+            );
+        }
+    }
+    assert_eq!(ok_count, 1, "并发请求同一 singleUse 文件只能成功下载 1 次");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(engine.get_item(&su_id).is_none());
+    assert!(!su_path.exists(), "singleUse 完整下载后托管区文件应彻底删除");
+}
+
+#[test]
+fn test_mdns_safe_peer_ip_filter() {
+    use qdrop_core::discovery::is_safe_peer_ip;
+    use std::net::Ipv6Addr;
+
+    // 接受：RFC1918 私网、Tailscale CGNAT、IPv6 ULA
+    assert!(is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
+    assert!(is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+    assert!(is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+    assert!(is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2))));
+    assert!(is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+    assert!(is_safe_peer_ip(IpAddr::V6("fd00::1".parse::<Ipv6Addr>().unwrap())));
+
+    // 拒绝：loopback、link-local、未指定、公网、IPv6 link-local / ::1
+    assert!(!is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    assert!(!is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+    assert!(!is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
+    assert!(!is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(!is_safe_peer_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251))));
+    assert!(!is_safe_peer_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(!is_safe_peer_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+    assert!(!is_safe_peer_ip(IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap())));
+    assert!(!is_safe_peer_ip(IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap())));
+}
+
+#[test]
+fn test_cleanup_stale_part_files_only_removes_qdrop_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let qdrop_part = tmp.path().join(".qdrop-abcd1234.part");
+    let firefox_part = tmp.path().join("ubuntu.iso.part");
+    let other_hidden = tmp.path().join(".other_temp.part");
+    let normal = tmp.path().join("notes.txt");
+
+    std::fs::write(&qdrop_part, b"q").unwrap();
+    std::fs::write(&firefox_part, b"f").unwrap();
+    std::fs::write(&other_hidden, b"o").unwrap();
+    std::fs::write(&normal, b"n").unwrap();
+
+    qdrop_core::storage::cleanup_stale_part_files(tmp.path());
+
+    assert!(!qdrop_part.exists(), "应清理 .qdrop-*.part 临时文件");
+    assert!(firefox_part.exists(), "绝不得误删第三方 .part 文件");
+    assert!(other_hidden.exists(), "绝不得误删非 .qdrop- 前缀的隐藏 .part 文件");
+    assert!(normal.exists(), "绝不得误删普通文件");
+}
+
+#[tokio::test]
+async fn test_thumb_pixel_area_limit_422() {
+    let (engine, base, tmp) = spawn_test_server().await;
+    let tok = engine.security_config().token;
+
+    // 构造 10000x10000 PNG（单边 <= 24000，但总像素 100MP > 64MP）
+    let mut big_area_png = Vec::new();
+    big_area_png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut h = crc32fast::Hasher::new();
+    h.update(&ihdr);
+    big_area_png.extend_from_slice(&13u32.to_be_bytes());
+    big_area_png.extend_from_slice(&ihdr);
+    big_area_png.extend_from_slice(&h.finalize().to_be_bytes());
+    let mut idat_h = crc32fast::Hasher::new();
+    idat_h.update(b"IDAT");
+    big_area_png.extend_from_slice(&0u32.to_be_bytes());
+    big_area_png.extend_from_slice(b"IDAT");
+    big_area_png.extend_from_slice(&idat_h.finalize().to_be_bytes());
+    big_area_png.extend_from_slice(&0u32.to_be_bytes());
+    big_area_png.extend_from_slice(b"IEND");
+    big_area_png.extend_from_slice(&0xAE42_6082u32.to_be_bytes());
+
+    let p = tmp.path().join("huge_area.png");
+    std::fs::write(&p, &big_area_png).unwrap();
+    let item = engine
+        .add_local_files(vec![p], None, None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{}/thumbs/{}?w=320&t={}", base, item.id, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+    assert!(resp.text().await.unwrap().contains("IMAGE_TOO_LARGE"));
+}
+
+#[tokio::test]
+async fn test_upload_multipart_bounds_meta_and_discards_unknown_fields() {
+    let (engine, base, _tmp) = spawn_test_server().await;
+    let tok = engine.security_config().token;
+    let client = reqwest::Client::new();
+
+    let form = reqwest::multipart::Form::new()
+        .text("unknownGiant", "X".repeat(64 * 1024))
+        .text("deviceName", "D".repeat(8192)) // > 4096 字节会被丢弃回落默认名
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"ok-bytes".to_vec())
+                .file_name("bounded.txt")
+                .mime_str("text/plain")
+                .unwrap(),
+        );
+    let resp = client
+        .post(format!("{}/api/upload?t={}", base, tok))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let items: Vec<RoomItem> = resp.json().await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].sender_device, "网页端设备");
+}
+
+#[tokio::test]
+async fn test_token_disabled_does_not_emit_set_cookie() {
+    let (engine, base, _tmp) = spawn_test_server().await;
+    let mut sec = engine.security_config();
+    sec.token_enabled = false;
+    engine.update_security(sec);
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{}/api/session?t=arbitrary_injected_val", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("set-cookie").is_none(),
+        "token_enabled == false 时不得将 ?t= 原样写入 Set-Cookie"
+    );
+}
+
+/// 发送一条带 mask 的 RFC 6455 Text 帧（供测试模拟客户端上行消息）。
+async fn ws_send_text_frame(stream: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81); // FIN + text opcode
+    if payload.len() < 126 {
+        frame.push(0x80 | (payload.len() as u8));
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ws_reconnect_conn_id_and_device_name_limit() {
+    let (engine, base, _tmp) = spawn_test_server().await;
+    let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+    let tok = engine.security_config().token;
+
+    // 1. 同一 client_id 闪断重连：旧连接关闭绝不得踢掉新连接
+    let old_ws = connect_test_ws(port, &tok, "flaky_phone", "OldConn").await;
+    let mut new_ws = connect_test_ws(port, &tok, "flaky_phone", "NewConn").await;
+    drop(old_ws);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let clients = engine.list_clients();
+    let active = clients
+        .iter()
+        .find(|c| c.client_id == "flaky_phone")
+        .expect("旧连接断开不应误删同 client_id 的新连接");
+    assert_eq!(active.device_name, "NewConn");
+
+    // 2. UpdateDeviceName 超长设备名应被裁剪至 <= 64 字符
+    let long_name = "手".repeat(120);
+    let update_msg = serde_json::json!({
+        "type": "updateDeviceName",
+        "payload": { "deviceName": long_name }
+    })
+    .to_string();
+    ws_send_text_frame(&mut new_ws, &update_msg).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let updated = engine
+        .list_clients()
+        .into_iter()
+        .find(|c| c.client_id == "flaky_phone")
+        .unwrap();
+    assert_eq!(updated.device_name.chars().count(), 64);
+
+    // 3. 断开新连接后应正常移除
+    drop(new_ws);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        engine
+            .list_clients()
+            .iter()
+            .all(|c| c.client_id != "flaky_phone"),
+        "新连接断开后应正常清理设备"
+    );
 }
