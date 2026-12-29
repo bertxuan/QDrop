@@ -145,6 +145,10 @@ fn register_push_clipboard(
             if event.state() != ShortcutState::Pressed {
                 return;
             }
+            if clipboard::is_push_in_flight() {
+                tracing::debug!("剪贴板推送正在进行中，跳过重复热键触发");
+                return;
+            }
             let handle = app_handle.clone();
             let eng = engine.clone();
             tauri::async_runtime::spawn(async move {
@@ -165,6 +169,10 @@ fn register_push_clipboard(
                         );
                     }
                     Err(err) => {
+                        if clipboard::is_busy_error(&err) {
+                            tracing::debug!("剪贴板推送正在进行中，跳过重复热键触发");
+                            return;
+                        }
                         eng.emit_toast(
                             ToastLevel::Warning,
                             "剪贴板为空或不可投送",

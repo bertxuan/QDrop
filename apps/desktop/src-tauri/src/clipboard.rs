@@ -1,11 +1,65 @@
 //! 跨平台系统剪贴板桥接（基于纯 Rust `arboard`，支持文本与截图 PNG 落盘投送）。
 
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arboard::Clipboard;
 use image::RgbaImage;
 use qdrop_core::types::{AddTextRequest, RoomItem};
 use qdrop_core::QDropEngine;
+
+/// 剪贴板推送正在执行时的可识别错误文案（用于防重入静默跳过）。
+pub const CLIPBOARD_BUSY_ERR: &str = "剪贴板读取正在进行中，请稍候";
+
+/// 全局防重入标记：避免按住热键或连点按钮/托盘导致并发重复落盘与推图。
+static CLIPBOARD_PUSH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 临时截图文件递增序号（配合 PID 与纳秒时间戳确保同目录绝不冲突）。
+static CLIP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 当前是否有剪贴板读取/投送任务正在执行。
+pub fn is_push_in_flight() -> bool {
+    CLIPBOARD_PUSH_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// 判断错误是否来自防重入保护。
+pub fn is_busy_error(err: &str) -> bool {
+    err == CLIPBOARD_BUSY_ERR
+}
+
+struct ClipboardPushGuard;
+
+impl Drop for ClipboardPushGuard {
+    fn drop(&mut self) {
+        CLIPBOARD_PUSH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// 写入纯文本到系统剪贴板。
 pub fn write_text(text: &str) -> Result<(), String> {
@@ -18,11 +72,22 @@ pub fn write_text(text: &str) -> Result<(), String> {
 }
 
 /// 读取系统剪贴板（优先文本，其次截图图片保存为 PNG）并推送到 QDrop 房间。
+/// 内置全局 `AtomicBool` + RAII Guard 防重入保护：上一次读取落盘未完成时立即跳过。
 pub async fn read_clipboard_and_push(engine: &QDropEngine) -> Result<RoomItem, String> {
+    if CLIPBOARD_PUSH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(CLIPBOARD_BUSY_ERR.to_string());
+    }
+    let guard = ClipboardPushGuard;
     let engine_cloned = engine.clone();
-    tauri::async_runtime::spawn_blocking(move || read_clipboard_and_push_sync(&engine_cloned))
-        .await
-        .map_err(|e| format!("剪贴板任务执行失败: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        read_clipboard_and_push_sync(&engine_cloned)
+    })
+    .await
+    .map_err(|e| format!("剪贴板任务执行失败: {}", e))?
 }
 
 fn read_clipboard_and_push_sync(engine: &QDropEngine) -> Result<RoomItem, String> {
@@ -77,10 +142,7 @@ fn read_clipboard_and_push_sync(engine: &QDropEngine) -> Result<RoomItem, String
         std::fs::create_dir_all(&target_dir)
             .map_err(|e| format!("创建剪贴板图片保存目录失败: {}", e))?;
 
-        let (_final_name, file_path) =
-            qdrop_core::allocate_unique_timestamped_path(&target_dir, "clipboard.png");
-        rgba.save_with_format(&file_path, image::ImageFormat::Png)
-            .map_err(|e| format!("保存剪贴板截图 PNG 失败: {}", e))?;
+        let file_path = save_rgba_png_atomic(&target_dir, &rgba)?;
 
         let added = engine
             .add_local_files(vec![file_path], None, None)
@@ -92,6 +154,52 @@ fn read_clipboard_and_push_sync(engine: &QDropEngine) -> Result<RoomItem, String
     }
 
     Err("剪贴板中没有可用的文件、文本或图片内容".to_string())
+}
+
+fn next_clip_temp_name() -> String {
+    let seq = CLIP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(".qdrop-clip-{}-{}-{}.part", std::process::id(), nanos, seq)
+}
+
+/// 将截图 RGBA 像素先原子写入同目录 `.qdrop-clip-*.part` 临时文件，编码写盘成功后再 rename 为正式 PNG。
+fn save_rgba_png_atomic(target_dir: &Path, rgba: &RgbaImage) -> Result<PathBuf, String> {
+    let temp_path = target_dir.join(next_clip_temp_name());
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|e| format!("创建剪贴板截图临时文件失败: {}", e))?;
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+
+    let mut writer = BufWriter::new(file);
+    rgba.write_to(&mut writer, image::ImageFormat::Png)
+        .map_err(|e| format!("编码剪贴板截图 PNG 失败: {}", e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("刷新剪贴板截图临时文件失败: {}", e))?;
+    let file: File = writer
+        .into_inner()
+        .map_err(|e| format!("完成剪贴板截图缓冲写入失败: {}", e))?;
+    file.sync_all()
+        .map_err(|e| format!("同步剪贴板截图临时文件落盘失败: {}", e))?;
+    drop(file);
+
+    let (_final_name, mut file_path) =
+        qdrop_core::allocate_unique_timestamped_path(target_dir, "clipboard.png");
+    if file_path.exists() {
+        let (_retry_name, retry_path) =
+            qdrop_core::allocate_unique_timestamped_path(target_dir, "clipboard.png");
+        file_path = retry_path;
+    }
+
+    std::fs::rename(&temp_path, &file_path)
+        .map_err(|e| format!("原子重命名剪贴板截图 PNG 失败: {}", e))?;
+    temp_guard.disarm();
+    Ok(file_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -119,8 +227,25 @@ fn read_clipboard_files_win() -> Option<Vec<PathBuf>> {
         }
     }
 
+    const MAX_OPEN_RETRIES: u32 = 3;
+    const OPEN_RETRY_DELAY: Duration = Duration::from_millis(25);
+
     unsafe {
-        if OpenClipboard(0) == 0 {
+        let mut opened = false;
+        for attempt in 0..=MAX_OPEN_RETRIES {
+            if OpenClipboard(0) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < MAX_OPEN_RETRIES {
+                std::thread::sleep(OPEN_RETRY_DELAY);
+            }
+        }
+        if !opened {
+            tracing::debug!(
+                "OpenClipboard 重试 {} 次后仍失败，跳过本次 CF_HDROP 读取",
+                MAX_OPEN_RETRIES
+            );
             return None;
         }
         let _guard = ClipboardGuard;

@@ -17,6 +17,8 @@ import {
   Link2,
   Maximize2,
   Package,
+  PanelLeftClose,
+  PanelRightClose,
   Paperclip,
   QrCode,
   Sparkles,
@@ -339,6 +341,114 @@ const ISLAND_STYLES = `
   border: 1px solid rgba(251, 113, 133, 0.22);
 }
 
+.qdrop-shelf-handle {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 180ms ease;
+}
+
+.qdrop-shelf-handle:hover {
+  filter: brightness(1.09);
+}
+
+.qdrop-shelf-handle-right:hover {
+  transform: translateX(-2px) scale(1.04);
+}
+
+.qdrop-shelf-handle-left:hover {
+  transform: translateX(2px) scale(1.04);
+}
+
+.qdrop-shelf-handle:active {
+  transform: scale(0.95);
+}
+
+.qdrop-collapse-btn {
+  background: linear-gradient(
+    135deg,
+    rgba(0, 200, 190, 0.22) 0%,
+    rgba(13, 110, 255, 0.17) 100%
+  );
+  color: #0245a8;
+  border: 1px solid rgba(0, 168, 162, 0.65);
+  box-shadow:
+    0 2px 10px rgba(13, 110, 255, 0.16),
+    0 0 0 1px rgba(0, 200, 190, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 180ms ease,
+    border-color 180ms ease,
+    box-shadow 180ms ease,
+    color 180ms ease;
+}
+
+.qdrop-collapse-btn:hover {
+  background: linear-gradient(
+    135deg,
+    rgba(0, 200, 190, 0.34) 0%,
+    rgba(13, 110, 255, 0.26) 100%
+  );
+  color: #013585;
+  border-color: rgba(13, 110, 255, 0.62);
+  box-shadow:
+    0 4px 14px rgba(13, 110, 255, 0.24),
+    0 0 12px rgba(0, 200, 190, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+[data-theme="dark"] .qdrop-collapse-btn {
+  background: linear-gradient(
+    135deg,
+    rgba(0, 229, 212, 0.24) 0%,
+    rgba(37, 128, 255, 0.24) 100%
+  );
+  color: #e6fbff;
+  border: 1px solid rgba(66, 242, 228, 0.62);
+  box-shadow:
+    0 2px 12px rgba(0, 229, 212, 0.22),
+    0 0 10px rgba(13, 110, 255, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+[data-theme="dark"] .qdrop-collapse-btn:hover {
+  background: linear-gradient(
+    135deg,
+    rgba(0, 229, 212, 0.36) 0%,
+    rgba(37, 128, 255, 0.35) 100%
+  );
+  color: #ffffff;
+  border-color: rgba(110, 250, 238, 0.88);
+  box-shadow:
+    0 4px 16px rgba(0, 229, 212, 0.34),
+    0 0 16px rgba(13, 110, 255, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.qdrop-collapse-btn-right:hover {
+  transform: translateX(2px);
+}
+
+.qdrop-collapse-btn-left:hover {
+  transform: translateX(-2px);
+}
+
+.qdrop-collapse-btn:active {
+  transform: scale(0.95);
+}
+
+.qdrop-collapse-icon {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.qdrop-collapse-btn-right:hover .qdrop-collapse-icon {
+  transform: translateX(1px);
+}
+
+.qdrop-collapse-btn-left:hover .qdrop-collapse-icon {
+  transform: translateX(-1px);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .qdrop-island-pop-right,
   .qdrop-island-pop-left,
@@ -348,6 +458,12 @@ const ISLAND_STYLES = `
   .qdrop-plane-trail,
   .qdrop-check-reveal {
     animation: none !important;
+  }
+
+  .qdrop-shelf-handle,
+  .qdrop-collapse-btn,
+  .qdrop-collapse-icon {
+    transition: none !important;
   }
 }
 `;
@@ -571,7 +687,6 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   }, []);
 
   const copyTimerRef = useRef<number | null>(null);
-  const autoCollapseTimerRef = useRef<number | null>(null);
   const islandTimerRef = useRef<number | null>(null);
   const demoProgressTimerRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
@@ -634,19 +749,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   modeRef.current = mode;
   const islandPayloadRef = useRef<IslandPayload | null>(islandPayload);
   islandPayloadRef.current = islandPayload;
-  const draggingRef = useRef(dragging);
-  draggingRef.current = dragging;
-  const miniQrOpenRef = useRef(miniQrOpen);
-  miniQrOpenRef.current = miniQrOpen;
-  const hoveringRef = useRef(false);
   const islandHoveringRef = useRef(false);
-
-  const clearAutoCollapse = useCallback(() => {
-    if (autoCollapseTimerRef.current !== null) {
-      window.clearTimeout(autoCollapseTimerRef.current);
-      autoCollapseTimerRef.current = null;
-    }
-  }, []);
 
   const clearIslandTimer = useCallback(() => {
     if (islandTimerRef.current !== null) {
@@ -665,7 +768,6 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   const applyMode = useCallback(
     async (next: ShelfMode, temporaryPeek = false) => {
       const reqId = ++modeReqIdRef.current;
-      clearAutoCollapse();
       if (next !== 'island') {
         clearIslandTimer();
         clearDemoProgress();
@@ -697,7 +799,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         // 忽略预览模式窗口缩放错误
       }
     },
-    [clearAutoCollapse, clearDemoProgress, clearIslandTimer, markAllRead],
+    [clearDemoProgress, clearIslandTimer, markAllRead],
   );
 
   const scheduleIslandHide = useCallback(
@@ -747,21 +849,6 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     },
     [clearIslandTimer, scheduleIslandHide],
   );
-
-  const scheduleAutoCollapse = useCallback(() => {
-    clearAutoCollapse();
-    autoCollapseTimerRef.current = window.setTimeout(() => {
-      autoCollapseTimerRef.current = null;
-      if (
-        modeRef.current === 'expanded' &&
-        !draggingRef.current &&
-        !miniQrOpenRef.current &&
-        !hoveringRef.current
-      ) {
-        void applyMode('collapsed', false);
-      }
-    }, 450);
-  }, [applyMode, clearAutoCollapse]);
 
   // 与宿主窗口同步展开/收起状态，但不打断正在展示的灵动岛
   useEffect(() => {
@@ -915,7 +1002,6 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
 
   useEffect(() => {
     return () => {
-      clearAutoCollapse();
       clearIslandTimer();
       clearDemoProgress();
       miniToastTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -935,7 +1021,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         deckWindowListenersRef.current = null;
       }
     };
-  }, [clearAutoCollapse, clearDemoProgress, clearIslandTimer]);
+  }, [clearDemoProgress, clearIslandTimer]);
 
   const handleCopyMiniUrl = async () => {
     const target = state.qrUrl || state.serverUrl;
@@ -959,19 +1045,9 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     let unlisten: (() => void) | undefined;
     void subscribeFileDragDrop({
       onDragState: (active) => {
-        draggingRef.current = active;
         setDragging(active);
-        if (active) {
-          clearAutoCollapse();
-          if (modeRef.current !== 'expanded') {
-            void applyMode('expanded', false);
-          }
-        } else if (
-          modeRef.current === 'expanded' &&
-          !miniQrOpenRef.current &&
-          !hoveringRef.current
-        ) {
-          scheduleAutoCollapse();
+        if (active && modeRef.current !== 'expanded') {
+          void applyMode('expanded', false);
         }
       },
       onDropPaths: (paths) => {
@@ -994,7 +1070,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     return () => {
       unlisten?.();
     };
-  }, [applyMode, clearAutoCollapse, notify, scheduleAutoCollapse]);
+  }, [applyMode, notify]);
 
   const handlePickFiles = async () => {
     try {
@@ -1567,32 +1643,33 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         <button
           type="button"
           onClick={() => void applyMode('expanded', false)}
-          onMouseEnter={() => {
-            hoveringRef.current = true;
-            if (inTauri) void applyMode('expanded', false);
-          }}
-          onMouseLeave={() => {
-            hoveringRef.current = false;
-          }}
-          className={`animate-capsule-breathe ${
+          className={`animate-capsule-breathe qdrop-shelf-handle ${
             pauseCapsuleBreathe ? 'capsule-breathe-paused' : ''
-          } group relative flex h-14 w-11 flex-col items-center justify-center gap-1 text-white transition-all duration-200 hover:scale-105 active:scale-95 ${
+          } ${
+            dockLeft ? 'qdrop-shelf-handle-left' : 'qdrop-shelf-handle-right'
+          } group relative flex h-[60px] w-11 cursor-pointer items-center justify-center gap-0.5 border border-white/25 text-white ${
             inTauri
               ? dockLeft
-                ? 'rounded-r-full rounded-l-md'
-                : 'rounded-l-full rounded-r-md'
+                ? 'rounded-r-full rounded-l-md pl-0.5 pr-1'
+                : 'rounded-l-full rounded-r-md pl-1 pr-0.5'
               : 'rounded-full'
           }`}
           style={{
             background: 'var(--brand-gradient)',
           }}
-          title="展开 QDrop 悬浮投送舱"
-          aria-label="展开悬浮投送舱"
+          title="点击展开 QDrop 悬浮舱"
+          aria-label="点击展开 QDrop 悬浮舱"
         >
-          <span className="h-5 w-1 rounded-full bg-white/85 transition-all group-hover:h-6" />
+          {!dockLeft && (
+            <ChevronLeft className="h-3.5 w-3.5 shrink-0 text-white/90 transition-transform duration-150 group-hover:-translate-x-0.5" />
+          )}
+          <span className="h-5 w-1 shrink-0 rounded-full bg-white/90 shadow-xs transition-all duration-150 group-hover:h-6 group-hover:bg-white" />
+          {dockLeft && (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-white/90 transition-transform duration-150 group-hover:translate-x-0.5" />
+          )}
           {unreadCount > 0 && (
             <span
-              className={`font-mono-tabular absolute -top-1 flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-white px-1 text-[10px] font-bold text-[#0D6EFF] shadow-sm ${
+              className={`font-mono-tabular absolute -top-1.5 flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-white px-1 text-[10px] font-bold text-[#0D6EFF] shadow-sm ${
                 dockLeft ? '-right-1' : '-left-1'
               }`}
             >
@@ -1626,16 +1703,6 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     >
       <style>{ISLAND_STYLES}</style>
       <div
-        onMouseEnter={() => {
-          hoveringRef.current = true;
-          clearAutoCollapse();
-        }}
-        onMouseLeave={() => {
-          hoveringRef.current = false;
-          if (inTauri && !draggingRef.current && !miniQrOpenRef.current) {
-            scheduleAutoCollapse();
-          }
-        }}
         className={`glass-elevated qdrop-shelf-shell animate-panel-in flex h-full max-h-[424px] w-full max-w-[324px] flex-col overflow-hidden rounded-[26px] transition-all duration-200 ${
           dragging ? 'animate-drop-glow' : ''
         }`}
@@ -1643,21 +1710,21 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         {/* 顶部控制栏 */}
         <div
           data-tauri-drag-region
-          className="flex h-11 shrink-0 items-center justify-between border-b px-3.5"
+          className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div data-tauri-drag-region className="flex items-center gap-1.5">
+          <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5">
             <BrandLogo size={18} />
             <span
               data-tauri-drag-region
-              className="text-[12.5px] font-semibold tracking-tight"
+              className="shrink-0 whitespace-nowrap text-[13px] font-semibold tracking-tight"
               style={{ color: 'var(--text-primary)' }}
             >
               QDrop
             </span>
             <span
               data-tauri-drag-region
-              className="rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-tight"
+              className="shrink-0 whitespace-nowrap rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-tight"
               style={{
                 background: 'var(--bg-inset)',
                 border: '1px solid var(--border-subtle)',
@@ -1668,7 +1735,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             </span>
             {unreadCount > 0 && (
               <span
-                className="font-mono-tabular rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
+                className="font-mono-tabular shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
                 style={{
                   background: 'var(--brand-gradient-soft)',
                   color: 'var(--text-brand)',
@@ -1679,40 +1746,45 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             )}
           </div>
 
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={() => void showMainWindow()}
-              className="flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
               style={{ color: 'var(--text-secondary)' }}
               title="回到主窗口"
+              aria-label="回到主窗口"
             >
               <Maximize2 className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               onClick={() => setMiniQrOpen((v) => !v)}
-              className="flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
               style={{
                 color: miniQrOpen ? 'var(--text-brand)' : 'var(--text-secondary)',
                 background: miniQrOpen ? 'var(--brand-gradient-soft)' : 'transparent',
               }}
               title="切换迷你二维码"
+              aria-label="切换迷你二维码"
             >
               <QrCode className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               onClick={() => void applyMode('collapsed', false)}
-              className="flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="收起成边缘微光胶囊"
+              className={`qdrop-collapse-btn ${
+                dockLeft ? 'qdrop-collapse-btn-left' : 'qdrop-collapse-btn-right'
+              } ml-0.5 flex h-7 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-semibold leading-none`}
+              title="收起悬浮舱至屏幕边缘"
+              aria-label="收起悬浮舱"
             >
               {dockLeft ? (
-                <ChevronLeft className="h-4 w-4" />
+                <PanelLeftClose className="qdrop-collapse-icon h-3.5 w-3.5 shrink-0" />
               ) : (
-                <ChevronRight className="h-4 w-4" />
+                <PanelRightClose className="qdrop-collapse-icon h-3.5 w-3.5 shrink-0" />
               )}
+              <span>收起</span>
             </button>
           </div>
         </div>

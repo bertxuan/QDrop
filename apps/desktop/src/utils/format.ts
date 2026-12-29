@@ -197,6 +197,7 @@ export function resolveMediaUrl(
   token: string,
   tokenEnabled: boolean,
   hostPinSession?: string,
+  extraParams?: Record<string, string | number | boolean | null | undefined>,
 ): string | null {
   if (!rawUrl) return null;
   if (
@@ -209,18 +210,23 @@ export function resolveMediaUrl(
   }
   const base = serverUrl.replace(/\/+$/, '');
   const path = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
-  const params: string[] = [];
+  const qIdx = path.indexOf('?');
+  const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+  const search = new URLSearchParams(qIdx >= 0 ? path.slice(qIdx + 1) : '');
+  if (extraParams) {
+    for (const [key, value] of Object.entries(extraParams)) {
+      if (value === null || value === undefined || value === '') continue;
+      search.set(key, String(value));
+    }
+  }
   if (tokenEnabled && token) {
-    params.push(`t=${encodeURIComponent(token)}`);
+    search.set('t', token);
   }
   if (hostPinSession) {
-    params.push(`pin_session=${encodeURIComponent(hostPinSession)}`);
+    search.set('pin_session', hostPinSession);
   }
-  if (params.length === 0) {
-    return `${base}${path}`;
-  }
-  const sep = path.includes('?') ? '&' : '?';
-  return `${base}${path}${sep}${params.join('&')}`;
+  const qs = search.toString();
+  return qs ? `${base}${pathname}?${qs}` : `${base}${pathname}`;
 }
 
 export function isCodeLikeText(text: string): boolean {

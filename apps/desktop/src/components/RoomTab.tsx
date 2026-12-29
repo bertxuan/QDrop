@@ -159,19 +159,9 @@ export function RoomTab({
   const [sending, setSending] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [failedImageIds, setFailedImageIds] = useState<Set<string>>(() => new Set());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
-
-  const markImageFailed = useCallback((id: string) => {
-    setFailedImageIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-  }, []);
 
   const counts = useMemo(() => {
     const map: Record<FilterKey, number> = {
@@ -359,10 +349,10 @@ export function RoomTab({
       {/* 真实网速「液态波浪进度（Liquid Velocity Wave）」：独立订阅 external store，进度刷新不重绘卡片流 */}
       <ActiveTransferBanner />
 
-      {/* 统一时间轴卡片流（增量窗口化 + content-visibility + React.memo） */}
+      {/* 统一时间轴卡片流（增量窗口化 + React.memo，零 content-visibility 裁切） */}
       <div
         ref={scrollContainerRef}
-        className="qdrop-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3.5 pb-3"
+        className="qdrop-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3.5 pt-1 pb-3"
       >
         {filteredItems.length === 0 ? (
           <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 text-center">
@@ -402,8 +392,6 @@ export function RoomTab({
                 hostPinSession={hostPinSession}
                 isRecentRemote={Boolean(recentRemoteIds?.has(item.id))}
                 isCopied={copiedId === item.id}
-                imgFailed={failedImageIds.has(item.id)}
-                onMarkImageFailed={markImageFailed}
                 onCopy={handleCopy}
                 onOpenFile={onOpenFile}
                 onOpenUrl={onOpenUrl}
@@ -745,8 +733,6 @@ interface RoomItemCardProps {
   hostPinSession?: string;
   isRecentRemote: boolean;
   isCopied: boolean;
-  imgFailed: boolean;
-  onMarkImageFailed: (id: string) => void;
   onCopy: (id: string, text: string, label?: string) => Promise<void>;
   onOpenFile: (path: string) => Promise<void>;
   onOpenUrl: (url: string) => Promise<void>;
@@ -763,8 +749,6 @@ const RoomItemCard = memo(function RoomItemCard({
   hostPinSession,
   isRecentRemote,
   isCopied,
-  imgFailed,
-  onMarkImageFailed,
   onCopy,
   onOpenFile,
   onOpenUrl,
@@ -772,6 +756,17 @@ const RoomItemCard = memo(function RoomItemCard({
   onRemoveItem,
   onPreviewImage,
 }: RoomItemCardProps) {
+  const [imgStage, setImgStage] = useState<'thumb' | 'preview' | 'failed'>('thumb');
+  const preferredThumbWidth =
+    typeof window !== 'undefined' && window.devicePixelRatio > 1.25 ? 1440 : 1024;
+  const thumbRawUrl = item.fileMeta?.thumbnailUrl ?? null;
+  const previewRawUrl =
+    item.fileMeta?.previewUrl ?? item.fileMeta?.downloadUrl ?? null;
+
+  useEffect(() => {
+    setImgStage('thumb');
+  }, [item.id, thumbRawUrl, previewRawUrl, item.fileMeta?.sizeBytes]);
+
   const enterAnimClass = isRecentRemote
     ? 'animate-fly-in-bottom'
     : 'animate-card-enter';
@@ -794,7 +789,7 @@ const RoomItemCard = memo(function RoomItemCard({
 
     return (
       <article
-        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} flex items-center gap-2.5 rounded-[18px] p-3`}
+        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} flex shrink-0 items-center gap-2.5 rounded-[18px] p-3`}
       >
         <div
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl"
@@ -853,43 +848,72 @@ const RoomItemCard = memo(function RoomItemCard({
 
   /* 2. 图片缩略图卡片 */
   if (item.kind === 'image' && item.fileMeta) {
-    const thumbUrl = resolveMediaUrl(
-      serverUrl,
-      item.fileMeta.thumbnailUrl ?? item.fileMeta.previewUrl,
-      token,
-      tokenEnabled,
-      hostPinSession,
-    );
+    const thumbUrl = thumbRawUrl
+      ? resolveMediaUrl(
+          serverUrl,
+          thumbRawUrl,
+          token,
+          tokenEnabled,
+          hostPinSession,
+          { w: preferredThumbWidth },
+        )
+      : null;
     const previewUrl = resolveMediaUrl(
       serverUrl,
-      item.fileMeta.previewUrl ?? item.fileMeta.downloadUrl,
+      previewRawUrl,
       token,
       tokenEnabled,
       hostPinSession,
     );
+    const canFallbackToPreview = Boolean(
+      thumbUrl && previewUrl && thumbUrl !== previewUrl,
+    );
+    const activeSrc =
+      imgStage === 'preview' && previewUrl ? previewUrl : (thumbUrl ?? previewUrl);
+    const isWideImage = Boolean(
+      item.fileMeta.width &&
+        item.fileMeta.height &&
+        item.fileMeta.width / item.fileMeta.height >= 2.2,
+    );
+
+    const handleImageError = () => {
+      if (imgStage === 'thumb' && canFallbackToPreview) {
+        setImgStage('preview');
+      } else {
+        setImgStage('failed');
+      }
+    };
 
     return (
       <article
-        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} overflow-hidden rounded-[18px] p-2.5`}
+        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} shrink-0 overflow-hidden rounded-[18px] p-2.5`}
       >
-        {thumbUrl && !imgFailed ? (
+        {activeSrc && imgStage !== 'failed' ? (
           <button
             type="button"
             onClick={() =>
               onPreviewImage(
-                previewUrl ?? thumbUrl,
+                previewUrl ?? activeSrc,
                 item.fileMeta?.fileName ?? item.title,
               )
             }
-            className="group relative block h-48 w-full overflow-hidden rounded-[13px]"
+            className={
+              isWideImage
+                ? 'group relative flex min-h-[112px] max-h-52 w-full items-center justify-center overflow-hidden rounded-[13px] p-1.5'
+                : 'group relative block h-48 w-full overflow-hidden rounded-[13px]'
+            }
             style={{ background: 'var(--bg-inset)' }}
           >
             <img
-              src={thumbUrl}
+              src={activeSrc}
               alt={item.fileMeta.fileName}
-              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-              loading="lazy"
-              onError={() => onMarkImageFailed(item.id)}
+              className={
+                isWideImage
+                  ? 'max-h-[196px] w-full rounded-[9px] object-contain transition-transform duration-300 group-hover:scale-[1.015]'
+                  : 'h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]'
+              }
+              decoding="async"
+              onError={handleImageError}
             />
             {item.fileMeta.width && item.fileMeta.height && (
               <span className="font-mono-tabular absolute right-2 bottom-2 rounded-full bg-black/45 px-2 py-0.5 text-[10px] text-white backdrop-blur-sm">
@@ -907,8 +931,21 @@ const RoomItemCard = memo(function RoomItemCard({
           >
             <FileImage className="h-6 w-6 opacity-60" />
             <span className="text-[11px]">
-              {imgFailed ? '缩略图暂不可用，可尝试打开原图' : '暂无缩略图预览'}
+              {imgStage === 'failed' ? '图片加载失败' : '暂无缩略图预览'}
             </span>
+            {imgStage === 'failed' && activeSrc && (
+              <button
+                type="button"
+                onClick={() => setImgStage('thumb')}
+                className="rounded-full px-2.5 py-0.5 text-[10.5px] font-medium transition hover:opacity-85"
+                style={{
+                  background: 'var(--brand-gradient-soft)',
+                  color: 'var(--text-brand)',
+                }}
+              >
+                重试加载
+              </button>
+            )}
           </div>
         )}
 
@@ -961,7 +998,7 @@ const RoomItemCard = memo(function RoomItemCard({
     const host = extractUrlHost(cleanUrl);
     return (
       <article
-        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} rounded-[18px] p-3`}
+        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} shrink-0 rounded-[18px] p-3`}
       >
         <div className="flex items-start gap-2.5">
           <div
@@ -1055,7 +1092,7 @@ const RoomItemCard = memo(function RoomItemCard({
   if (item.kind === 'text') {
     return (
       <article
-        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} rounded-[18px] p-3`}
+        className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} shrink-0 rounded-[18px] p-3`}
       >
         <div
           className={`selectable-text max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-xl px-2.5 py-2 text-[12.5px] leading-relaxed qdrop-scroll ${
@@ -1125,7 +1162,7 @@ const RoomItemCard = memo(function RoomItemCard({
   const fm = item.fileMeta;
   return (
     <article
-      className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} flex items-center gap-2.5 rounded-[18px] p-3`}
+      className={`glass-card-lite glass-card-hover qdrop-list-item ${enterAnimClass} flex shrink-0 items-center gap-2.5 rounded-[18px] p-3`}
     >
       <div
         className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl"

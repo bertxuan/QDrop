@@ -14,9 +14,9 @@ pub const MAIN_DEFAULT_HEIGHT: f64 = 800.0;
 pub const MAIN_MIN_WIDTH: f64 = 480.0;
 pub const MAIN_MIN_HEIGHT: f64 = 620.0;
 
-/// 收起态悬浮胶囊窗口逻辑尺寸（留出阴影与未读角标安全边距，避免裁切）。
-pub const SHELF_COLLAPSED_WIDTH: f64 = 72.0;
-pub const SHELF_COLLAPSED_HEIGHT: f64 = 92.0;
+/// 收起态悬浮胶囊窗口逻辑尺寸（相对 44×60 按钮在左侧留出 64px、上下各留出 42px 安全边距，确保光晕渐变消散、未读角标与悬停微凸不被裁切）。
+pub const SHELF_COLLAPSED_WIDTH: f64 = 108.0;
+pub const SHELF_COLLAPSED_HEIGHT: f64 = 144.0;
 
 /// 展开态悬浮胶囊窗口逻辑尺寸（对齐 `DropShelf.tsx` max-w-324 / max-h-424 + p-2）。
 pub const SHELF_EXPANDED_WIDTH: f64 = 340.0;
@@ -331,13 +331,18 @@ pub fn toggle_shelf(app: &AppHandle, engine: &QDropEngine) -> Result<bool, Strin
         .get_webview_window(SHELF_WINDOW_LABEL)
         .ok_or_else(|| "未找到悬浮胶囊窗口".to_string())?;
 
-    SHELF_TEMP_PEEK.store(false, Ordering::SeqCst);
-
     let currently_visible = shelf
         .is_visible()
         .unwrap_or_else(|_| engine.shelf_state().visible);
+    let was_temp_peek = SHELF_TEMP_PEEK.swap(false, Ordering::SeqCst);
+    let active_mode = SHELF_ACTIVE_MODE.load(Ordering::SeqCst);
 
     if currently_visible {
+        // 若悬浮舱原本处于隐藏态、仅因收到文件触发灵动岛临时探出，按热键将其转为正常展开常显，而非直接隐藏
+        if was_temp_peek && active_mode == SHELF_MODE_ISLAND {
+            set_shelf_mode(app, engine, "expanded", false)?;
+            return Ok(true);
+        }
         shelf
             .hide()
             .map_err(|e| format!("隐藏悬浮胶囊失败: {}", e))?;
@@ -389,7 +394,7 @@ pub fn set_shelf_expanded(
 
 /// 切换悬浮胶囊三态（`"collapsed"` | `"island"` | `"expanded"`）。
 /// - `"island"`：贴边显示 `308×86` 水平灵动岛，Windows 下使用 `SW_SHOWNOACTIVATE` 绝不抢占焦点；
-/// - `"collapsed"`：若为临时 peek 且原本隐藏则优雅隐藏，否则缩回 `72×92` 贴边胶囊；
+/// - `"collapsed"`：若为临时 peek 且原本隐藏则优雅隐藏，否则缩回 `108×144` 贴边胶囊；
 /// - `"expanded"`：清除临时 peek 标记，调整为 `340×440` 完整投递卡片并显示。
 pub fn set_shelf_mode(
     app: &AppHandle,
@@ -405,6 +410,8 @@ pub fn set_shelf_mode(
 
     match mode {
         "island" => {
+            // 临时探出故意不改写 engine.shelf_state().visible，以便倒计时结束能退回隐藏态；
+            // 期间若用户按 Alt+Shift+Q，toggle_shelf 会依据 SHELF_TEMP_PEEK + SHELF_MODE_ISLAND 转为展开常显。
             let was_hidden = !engine.shelf_state().visible;
             let is_temp = temporary_peek || was_hidden;
             SHELF_TEMP_PEEK.store(is_temp, Ordering::SeqCst);

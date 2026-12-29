@@ -302,19 +302,9 @@ textarea,
   box-shadow: var(--shadow-sm), var(--inner-glow);
 }
 
+/* 移除 content-visibility: auto，避免 WebView2 快速滚动时按 intrinsic-size 裁切卡片上半截及阻断图片绘制 */
 .qdrop-list-item {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
-}
-
-.qdrop-history-item {
-  contain-intrinsic-size: auto 58px;
-}
-
-.qdrop-list-item:hover,
-.qdrop-list-item:focus-within,
-.qdrop-list-item.animate-fly-in-bottom {
-  content-visibility: visible;
+  min-width: 0;
 }
 
 .glass-elevated {
@@ -458,7 +448,7 @@ textarea,
   }
   50% {
     opacity: 0.92;
-    transform: scale(1.06);
+    transform: scale(1.03);
   }
 }
 
@@ -466,8 +456,8 @@ textarea,
   position: relative;
   isolation: isolate;
   box-shadow:
-    0 6px 18px rgba(13, 110, 255, 0.28),
-    0 0 14px rgba(0, 229, 212, 0.34);
+    0 2px 12px rgba(13, 110, 255, 0.24),
+    0 0 12px rgba(0, 229, 212, 0.28);
 }
 
 .animate-capsule-breathe::before {
@@ -478,8 +468,8 @@ textarea,
   border-radius: inherit;
   pointer-events: none;
   box-shadow:
-    0 8px 26px rgba(13, 110, 255, 0.44),
-    0 0 24px rgba(0, 229, 212, 0.58);
+    0 2px 20px rgba(13, 110, 255, 0.36),
+    0 0 20px rgba(0, 229, 212, 0.44);
   animation: qdrop-breathe 2.8s ease-in-out infinite;
   will-change: opacity, transform;
 }
