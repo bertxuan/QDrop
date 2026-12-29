@@ -59,9 +59,6 @@ import type { MainTab, ToastMessage } from './types';
 const CollabEditor = lazy(() =>
   import('./components/CollabEditor').then((m) => ({ default: m.CollabEditor })),
 );
-const FlickStageModal = lazy(() =>
-  import('./components/FlickStageModal').then((m) => ({ default: m.FlickStageModal })),
-);
 const ImageLightbox = lazy(() =>
   import('./components/ImageLightbox').then((m) => ({ default: m.ImageLightbox })),
 );
@@ -121,8 +118,6 @@ export function App() {
   const [textComposerOpen, setTextComposerOpen] = useState(false);
   const [hasOpenedTextComposer, setHasOpenedTextComposer] = useState(false);
   const [textSending, setTextSending] = useState(false);
-  const [flickStageOpen, setFlickStageOpen] = useState(false);
-  const [hasOpenedFlickStage, setHasOpenedFlickStage] = useState(false);
   const [deviceSheetOpen, setDeviceSheetOpen] = useState(false);
   const [lightboxState, setLightboxState] = useState<{ images: RoomItem[]; index: number } | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -591,7 +586,6 @@ export function App() {
       pinRequired ||
       readOnly ||
       textComposerOpen ||
-      flickStageOpen ||
       deviceSheetOpen ||
       lightboxState !== null
     ) {
@@ -641,7 +635,6 @@ export function App() {
     pinRequired,
     readOnly,
     textComposerOpen,
-    flickStageOpen,
     deviceSheetOpen,
     lightboxState,
     uploadQueue,
@@ -678,28 +671,6 @@ export function App() {
     [clients.length, clientCountHint],
   );
 
-  const handleFlickUploadFiles = useCallback(
-    (files: File[]): boolean => {
-      if (readOnly) {
-        pushToast('warning', '当前房间为只读模式，无法上传文件');
-        return false;
-      }
-      if (wsStatus !== 'connected') {
-        pushToast('warning', '连接已断开，请等待重连后再甩传');
-        return false;
-      }
-      const validFiles = files.filter((file) => typeof File !== 'undefined' ? file instanceof File : Boolean(file && file.name));
-      if (validFiles.length === 0) {
-        pushToast('warning', '未选择有效文件');
-        return false;
-      }
-      uploadQueue.enqueueFiles(validFiles);
-      setActiveTab('live');
-      return true;
-    },
-    [readOnly, wsStatus, uploadQueue, pushToast],
-  );
-
   const handleTabChange = (tab: MainTab) => {
     setActiveTab(tab);
     if (tab === 'collab') {
@@ -710,11 +681,6 @@ export function App() {
   const handleOpenTextComposer = useCallback(() => {
     setHasOpenedTextComposer(true);
     setTextComposerOpen(true);
-  }, []);
-
-  const handleOpenFlickStage = useCallback(() => {
-    setHasOpenedFlickStage(true);
-    setFlickStageOpen(true);
   }, []);
 
   const handleFeedDelete = useCallback(
@@ -737,7 +703,7 @@ export function App() {
   );
 
   return (
-    <div className="flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-hidden">
+    <div className="flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-clip">
       <TopHeader
         roomId={roomId}
         hostName={hostName}
@@ -836,7 +802,6 @@ export function App() {
                 onDelete={handleFeedDelete}
                 onOpenImage={handleFeedOpenImage}
                 onFilesDrop={handleFeedFilesDrop}
-                onOpenFlickStage={handleOpenFlickStage}
                 onToast={pushToast}
               />
             ) : (
@@ -863,7 +828,7 @@ export function App() {
         </main>
       )}
 
-      {/* 底部拇指热区 4 入口 Dock + 隔空甩传飞翼入口 */}
+      {/* 底部拇指热区 4 入口 Dock */}
       {sessionReady && !pinRequired && !authError && (
         <BottomDock
           disabled={readOnly}
@@ -872,7 +837,6 @@ export function App() {
             setActiveTab('live');
           }}
           onOpenTextComposer={handleOpenTextComposer}
-          onOpenFlickStage={handleOpenFlickStage}
         />
       )}
 
@@ -890,6 +854,7 @@ export function App() {
                 setLightboxState((prev) => (prev ? { ...prev, index } : null))
               }
               onClose={() => setLightboxState(null)}
+              onToast={pushToast}
             />
           </Suspense>
         </LazyErrorBoundary>
@@ -924,29 +889,6 @@ export function App() {
                 uploadQueue.enqueueFiles(files);
                 setActiveTab('live');
               }}
-              onToast={pushToast}
-            />
-          </Suspense>
-        </LazyErrorBoundary>
-      )}
-
-      {/* 隔空甩传台 */}
-      {hasOpenedFlickStage && (
-        <LazyErrorBoundary
-          label="隔空甩传台"
-          onClose={() => {
-            setFlickStageOpen(false);
-            setHasOpenedFlickStage(false);
-          }}
-        >
-          <Suspense fallback={null}>
-            <FlickStageModal
-              open={flickStageOpen}
-              readOnly={readOnly}
-              connected={wsStatus === 'connected'}
-              onClose={() => setFlickStageOpen(false)}
-              onUploadFiles={handleFlickUploadFiles}
-              onSendText={handleSendText}
               onToast={pushToast}
             />
           </Suspense>

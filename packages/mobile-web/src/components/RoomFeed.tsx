@@ -3,22 +3,33 @@ import {
   Download,
   File,
   FileText,
+  Hand,
   Image as ImageIcon,
+  ImageDown,
   Layers,
   Loader2,
   Package,
-  Send,
   Trash2,
   UploadCloud,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getDownloadUrl, getPreviewUrl, getThumbnailUrl } from '../lib/api';
+import { getPreviewUrl, getThumbnailUrl } from '../lib/api';
 import {
   formatBytes,
   formatSpeed,
   isPackageItem,
   triggerHaptic,
 } from '../lib/format';
+import {
+  BATCH_DOWNLOAD_INTERVAL_MS,
+  isIOS,
+  isMobileBrowser,
+  isSvgItem,
+  resolveBatchSaveStrategy,
+  resolveListImageSrc,
+  shareBatchImagesToPhotos,
+  triggerFileDownload,
+} from '../lib/saveImage';
 import { useActiveTransfers } from '../lib/transferStore';
 import type { FilterCategory } from '../types';
 import { ItemCard } from './ItemCard';
@@ -31,7 +42,6 @@ interface RoomFeedProps {
   onDelete: (id: string) => void;
   onOpenImage: (images: RoomItem[], index: number) => void;
   onFilesDrop: (files: FileList) => void;
-  onOpenFlickStage?: () => void;
   onToast: (
     level: 'success' | 'error' | 'info' | 'warning',
     title: string,
@@ -63,6 +73,14 @@ function matchesFilter(item: RoomItem, filter: FilterCategory): boolean {
 
 const GALLERY_PAGE_SIZE = 36;
 const LIST_PAGE_SIZE = 40;
+
+function hasExternalFileDrag(
+  dataTransfer: DataTransfer | null | undefined,
+  internalDrag: boolean,
+): boolean {
+  if (internalDrag || !dataTransfer || !dataTransfer.types) return false;
+  return Array.from(dataTransfer.types).includes('Files');
+}
 
 const DIRECTION_LABELS: Record<TransferDirection, string> = {
   upload: '接收中',
@@ -207,6 +225,7 @@ function LoadMoreSentinel({ shown, total, onLoadMore }: LoadMoreSentinelProps) {
 
 interface GalleryThumbProps {
   item: RoomItem;
+  totalImageCount: number;
   readOnly: boolean;
   highlighted?: boolean;
   onOpenImage: (item: RoomItem) => void;
@@ -215,6 +234,7 @@ interface GalleryThumbProps {
 
 const GalleryThumb = memo(function GalleryThumb({
   item,
+  totalImageCount,
   readOnly,
   highlighted = false,
   onOpenImage,
@@ -222,7 +242,17 @@ const GalleryThumb = memo(function GalleryThumb({
 }: GalleryThumbProps) {
   const [fallback, setFallback] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
-  const src = fallback ? getPreviewUrl(item) : getThumbnailUrl(item, 360);
+  const primarySrc = resolveListImageSrc(item, totalImageCount, 720);
+  const previewSrc = getPreviewUrl(item);
+  const src = fallback
+    ? primarySrc === previewSrc
+      ? getThumbnailUrl(item, 720)
+      : previewSrc
+    : primarySrc;
+
+  useEffect(() => {
+    setFallback(false);
+  }, [item.id]);
 
   return (
     <div
@@ -240,9 +270,11 @@ const GalleryThumb = memo(function GalleryThumb({
         <img
           src={src}
           alt={item.fileMeta?.fileName || '图片'}
-          loading="lazy"
           decoding="async"
-          onError={() => setFallback(true)}
+          onError={() => {
+            if (!fallback) setFallback(true);
+          }}
+          style={{ WebkitTouchCallout: 'default', WebkitUserSelect: 'auto', userSelect: 'auto' }}
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
         />
         <div
@@ -293,17 +325,88 @@ export function RoomFeed({
   onDelete,
   onOpenImage,
   onFilesDrop,
-  onOpenFlickStage,
   onToast,
 }: RoomFeedProps) {
   const [filter, setFilter] = useState<FilterCategory>('all');
   const [galleryLimit, setGalleryLimit] = useState(GALLERY_PAGE_SIZE);
   const [listLimit, setListLimit] = useState(LIST_PAGE_SIZE);
   const [dragging, setDragging] = useState(false);
-  const [batchSaveProgress, setBatchSaveProgress] = useState<{ current: number; total: number } | null>(null);
+  const [batchSaveProgress, setBatchSaveProgress] = useState<{
+    mode: 'download' | 'share';
+    current: number;
+    total: number;
+  } | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const internalDragRef = useRef(false);
+  const dragResetTimerRef = useRef<number | null>(null);
   const batchTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef(false);
+
+  const isIosDevice = useMemo(() => isIOS(), []);
+  const isMobile = useMemo(() => isMobileBrowser(), []);
+
+  // 桌面端屏蔽页面内元素自拖拽（如误拖房间图片）；移动端本就不挂载拖放上传监听
+  useEffect(() => {
+    if (isMobile) return;
+
+    const clearPendingReset = () => {
+      if (dragResetTimerRef.current !== null) {
+        window.clearTimeout(dragResetTimerRef.current);
+        dragResetTimerRef.current = null;
+      }
+    };
+
+    const handlePointerDown = () => {
+      clearPendingReset();
+      internalDragRef.current = false;
+    };
+
+    const handleWindowDragStart = (e: DragEvent) => {
+      // 已被组件 cancel（如 ImageLightbox 的 onDragStart preventDefault）时不会触发 dragend，绝不可置为 true
+      if (e.defaultPrevented) return;
+      clearPendingReset();
+      internalDragRef.current = true;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      // 防御拖拽源节点被卸载导致漏发 dragend：按键已松开且鼠标移动时必然不再处于内部拖拽中
+      if (internalDragRef.current && e.buttons === 0) {
+        clearPendingReset();
+        internalDragRef.current = false;
+      }
+    };
+
+    const handleWindowDragEnd = () => {
+      clearPendingReset();
+      internalDragRef.current = false;
+    };
+
+    const handleWindowDrop = () => {
+      clearPendingReset();
+      // 延迟到当前事件分发结束后再复位，确保组件 onDrop 同步读取到 internalDragRef
+      dragResetTimerRef.current = window.setTimeout(() => {
+        dragResetTimerRef.current = null;
+        internalDragRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('pointermove', handlePointerMove, true);
+    // dragstart 使用冒泡阶段，以便准确识别 React onDragStart 的 e.defaultPrevented
+    window.addEventListener('dragstart', handleWindowDragStart);
+    window.addEventListener('dragend', handleWindowDragEnd, true);
+    window.addEventListener('drop', handleWindowDrop, true);
+
+    return () => {
+      clearPendingReset();
+      internalDragRef.current = false;
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('pointermove', handlePointerMove, true);
+      window.removeEventListener('dragstart', handleWindowDragStart);
+      window.removeEventListener('dragend', handleWindowDragEnd, true);
+      window.removeEventListener('drop', handleWindowDrop, true);
+    };
+  }, [isMobile]);
 
   // 切换筛选时重置窗口化数量
   useEffect(() => {
@@ -386,6 +489,11 @@ export function RoomFeed({
     [filteredItems],
   );
 
+  const batchStrategy = useMemo(
+    () => resolveBatchSaveStrategy(filteredImages),
+    [filteredImages],
+  );
+
   const showGallerySection =
     (filter === 'image' && filteredImages.length > 0) ||
     (filter === 'all' && filteredImages.length >= 2);
@@ -464,85 +572,154 @@ export function RoomFeed({
   ]);
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (readOnly) return;
+    if (isMobile || readOnly) return;
+    if (!hasExternalFileDrag(e.dataTransfer, internalDragRef.current)) {
+      if (dragging) setDragging(false);
+      return;
+    }
     e.preventDefault();
-    setDragging(true);
+    if (!dragging) setDragging(true);
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (isMobile) return;
     const related = e.relatedTarget as Node | null;
     if (related && e.currentTarget.contains(related)) return;
     setDragging(false);
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
+    if (isMobile) return;
+    const wasInternal = internalDragRef.current;
+    internalDragRef.current = false;
     setDragging(false);
-    if (readOnly) return;
+    if (readOnly || !hasExternalFileDrag(e.dataTransfer, wasInternal)) {
+      if (wasInternal) e.preventDefault();
+      return;
+    }
+    e.preventDefault();
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       onFilesDrop(e.dataTransfer.files);
     }
   };
 
-  const handleSaveAllImages = useCallback(() => {
+  const runThrottledBatchDownload = useCallback(
+    (targets: RoomItem[]) => {
+      if (targets.length === 0) return;
+      const total = targets.length;
+      if (total > 1) {
+        onToast(
+          'info',
+          `正在依次保存 ${total} 张原图…`,
+          '请保持当前页面打开',
+        );
+      }
+
+      let index = 0;
+      const runNext = () => {
+        if (unmountedRef.current) return;
+        try {
+          const item = targets[index];
+          setBatchSaveProgress({ mode: 'download', current: index + 1, total });
+          triggerFileDownload(item);
+          index += 1;
+
+          if (index < total) {
+            batchTimerRef.current = window.setTimeout(runNext, BATCH_DOWNLOAD_INTERVAL_MS);
+          } else {
+            batchTimerRef.current = window.setTimeout(() => {
+              batchTimerRef.current = null;
+              if (!unmountedRef.current) {
+                setBatchSaveProgress(null);
+                triggerHaptic(12);
+                onToast('info', `已发起保存 ${total} 张`);
+              }
+            }, BATCH_DOWNLOAD_INTERVAL_MS);
+          }
+        } catch {
+          batchTimerRef.current = null;
+          if (!unmountedRef.current) {
+            setBatchSaveProgress(null);
+            onToast('error', '批量保存中断，请重试');
+          }
+        }
+      };
+
+      runNext();
+    },
+    [onToast],
+  );
+
+  const openLightboxGuide = useCallback(
+    (targets: RoomItem[]) => {
+      const list = allImagesRef.current;
+      const firstTarget = targets.find((item) => !isSvgItem(item)) || targets[0];
+      const idx = list.findIndex((a) => a.id === firstTarget.id);
+      onOpenImage(list, Math.max(0, idx));
+      onToast(
+        'info',
+        isIosDevice
+          ? '左右滑动并长按图片，选「存储到“照片”」'
+          : '左右滑动并长按图片，选「下载图片」即可存入相册',
+      );
+    },
+    [isIosDevice, onOpenImage, onToast],
+  );
+
+  const handleSaveAllImages = useCallback(async () => {
     if (batchSaveProgress !== null) return;
     const targets = filteredImages.slice();
     if (targets.length === 0) return;
 
     triggerHaptic(10);
-    const total = targets.length;
-    if (total > 8) {
-      onToast('info', `正在依次保存 ${total} 张原图…`, '请保持当前页面打开，原图将直接保存');
+    const strategy = resolveBatchSaveStrategy(targets);
+
+    if (strategy === 'open-lightbox-guide') {
+      openLightboxGuide(targets);
+      return;
     }
 
-    const triggerOne = (item: RoomItem) => {
-      const link = document.createElement('a');
-      link.href = getDownloadUrl(item);
-      link.download = item.fileMeta?.fileName || `${item.id}.jpg`;
-      link.rel = 'noopener';
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      window.setTimeout(() => {
-        link.remove();
-      }, 150);
-    };
-
-    let index = 0;
-    const runNext = () => {
-      if (unmountedRef.current) return;
-      const item = targets[index];
-      setBatchSaveProgress({ current: index + 1, total });
-      triggerOne(item);
-      index += 1;
-
-      if (index < total) {
-        batchTimerRef.current = window.setTimeout(runNext, 320);
-      } else {
-        batchTimerRef.current = window.setTimeout(() => {
-          batchTimerRef.current = null;
+    if (strategy === 'native-share') {
+      const rasterTargets = targets.filter((item) => !isSvgItem(item));
+      setBatchSaveProgress({ mode: 'share', current: 1, total: rasterTargets.length });
+      let res: Awaited<ReturnType<typeof shareBatchImagesToPhotos>>;
+      try {
+        res = await shareBatchImagesToPhotos(rasterTargets, (current, total) => {
           if (!unmountedRef.current) {
-            setBatchSaveProgress(null);
-            triggerHaptic(12);
-            onToast('success', `已发起保存 ${total} 张原图`);
+            setBatchSaveProgress({ mode: 'share', current, total });
           }
-        }, 320);
+        });
+      } catch {
+        res = { action: 'fallback-guide' };
+      } finally {
+        if (!unmountedRef.current) {
+          setBatchSaveProgress(null);
+        }
       }
-    };
+      if (unmountedRef.current) return;
 
-    runNext();
-  }, [batchSaveProgress, filteredImages, onToast]);
+      if (res.action === 'shared') {
+        triggerHaptic(12);
+        onToast('success', `已完成 ${rasterTargets.length} 张图片的保存或分享`);
+      } else if (res.action === 'fallback-guide') {
+        openLightboxGuide(rasterTargets.length > 0 ? rasterTargets : targets);
+      }
+      return;
+    }
+
+    runThrottledBatchDownload(targets);
+  }, [batchSaveProgress, filteredImages, onToast, openLightboxGuide, runThrottledBatchDownload]);
 
   return (
     <div
       ref={feedRef}
-      className="mx-auto w-full min-w-0 max-w-[680px] overflow-x-hidden px-4 pb-[calc(10.5rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:max-w-none lg:overflow-x-visible lg:px-0 lg:pb-8"
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
+      className="mx-auto w-full min-w-0 max-w-[680px] overflow-x-clip px-4 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:max-w-none lg:overflow-x-visible lg:px-0 lg:pb-8"
+      onDragOver={isMobile ? undefined : handleDragOver}
+      onDragLeave={isMobile ? undefined : handleDragLeave}
+      onDrop={isMobile ? undefined : handleDrop}
     >
-      {/* 拖拽投送微光提示（桌面端浏览器访问时友好体验） */}
-      {dragging && !readOnly && (
+      {/* 拖拽投送微光提示（仅桌面端浏览器访问时启用，移动端完全屏蔽） */}
+      {!isMobile && dragging && !readOnly && (
         <div
           className="pointer-events-none fixed inset-4 z-40 flex flex-col items-center justify-center rounded-[28px] border-2 border-dashed text-center"
           style={{
@@ -595,25 +772,6 @@ export function RoomFeed({
             })}
           </div>
         </div>
-
-        {!readOnly && onOpenFlickStage && (
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic(10);
-              onOpenFlickStage();
-            }}
-            className="pressable glass-card hidden shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-semibold lg:inline-flex"
-            style={{
-              color: 'var(--text-brand)',
-              borderColor: 'var(--border-brand)',
-            }}
-            title="打开隔空甩传台"
-          >
-            <Send className="h-3.5 w-3.5 -rotate-45" />
-            <span>甩传台</span>
-          </button>
-        )}
       </div>
 
       {/* 独立订阅 WS 高频传输进度横幅，不触发 RoomFeed 与卡片重绘 */}
@@ -659,10 +817,10 @@ export function RoomFeed({
           </p>
         </div>
       ) : showGallerySection ? (
-        <div className="space-y-3">
+        <div className="flex flex-col gap-3">
           {/* 多图画廊宫格直看 */}
           <section className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
               <span className="flex items-center gap-1.5 text-[12px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
                 <ImageIcon className="h-3.5 w-3.5" style={{ color: 'var(--text-brand)' }} />
                 图片画廊 · {filteredImages.length} 张（轻触大图预览）
@@ -670,9 +828,9 @@ export function RoomFeed({
               {filteredImages.length > 1 && (
                 <button
                   type="button"
-                  onClick={handleSaveAllImages}
+                  onClick={() => void handleSaveAllImages()}
                   disabled={batchSaveProgress !== null}
-                  className="pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold disabled:opacity-70"
+                  className="pressable inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold disabled:opacity-70"
                   style={{
                     color: 'var(--text-brand)',
                     background: 'var(--brand-gradient-soft)',
@@ -683,8 +841,19 @@ export function RoomFeed({
                     <>
                       <Loader2 className="h-3 w-3 animate-spin" />
                       <span>
-                        保存中 {batchSaveProgress.current}/{batchSaveProgress.total}
+                        {batchSaveProgress.mode === 'share' ? '准备中' : '保存中'}{' '}
+                        {batchSaveProgress.current}/{batchSaveProgress.total}
                       </span>
+                    </>
+                  ) : batchStrategy === 'native-share' ? (
+                    <>
+                      <ImageDown className="h-3 w-3" />
+                      <span>存全部到相册</span>
+                    </>
+                  ) : batchStrategy === 'open-lightbox-guide' ? (
+                    <>
+                      <Hand className="h-3 w-3" />
+                      <span>长按存相册</span>
                     </>
                   ) : (
                     <>
@@ -701,6 +870,7 @@ export function RoomFeed({
                 <GalleryThumb
                   key={img.id}
                   item={img}
+                  totalImageCount={allImages.length}
                   readOnly={readOnly}
                   highlighted={highlightedItemId === img.id}
                   onDelete={onDelete}
@@ -726,6 +896,7 @@ export function RoomFeed({
                 item={item}
                 readOnly={readOnly}
                 highlighted={highlightedItemId === item.id}
+                totalImageCount={allImages.length}
                 onDelete={onDelete}
                 onToast={onToast}
               />
@@ -740,13 +911,14 @@ export function RoomFeed({
           )}
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="flex flex-col gap-3">
           {visibleFlatItems.map((item) => (
             <ItemCard
               key={item.id}
               item={item}
               readOnly={readOnly}
               highlighted={highlightedItemId === item.id}
+              totalImageCount={allImages.length}
               onDelete={onDelete}
               onToast={onToast}
               onOpenImage={item.kind === 'image' ? handleOpenGalleryImage : undefined}

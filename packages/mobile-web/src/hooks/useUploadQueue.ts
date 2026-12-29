@@ -15,6 +15,44 @@ const SMALL_FILE_THRESHOLD_BYTES = 5 * 1024 * 1024;
 const MAX_CONCURRENT_SMALL = 3;
 const MAX_CONCURRENT_LARGE = 2;
 const COMPLETED_AUTO_REMOVE_MS = 2800;
+const MAX_FAILED_TASKS = 5;
+
+function upsertFailedTask(
+  prev: UploadTask[],
+  taskId: string,
+  errorMessage: string,
+): UploadTask[] {
+  const target = prev.find((t) => t.id === taskId);
+  if (!target) return prev;
+
+  const updated: UploadTask = {
+    ...target,
+    status: 'failed',
+    speedBytesPerSec: 0,
+    etaSecs: null,
+    error: errorMessage,
+  };
+
+  // 将最新失败条置顶，并对同 fileName + sizeBytes 的旧 failed 历史去重，最多保留最近 MAX_FAILED_TASKS 条
+  const next: UploadTask[] = [updated];
+  let keptFailedCount = 1;
+
+  for (const t of prev) {
+    if (t.id === taskId) continue;
+    if (t.status === 'failed') {
+      if (t.fileName === updated.fileName && t.sizeBytes === updated.sizeBytes) {
+        continue;
+      }
+      if (keptFailedCount >= MAX_FAILED_TASKS) {
+        continue;
+      }
+      keptFailedCount += 1;
+    }
+    next.push(t);
+  }
+
+  return next;
+}
 
 function makeTaskId(): string {
   return `upl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -171,19 +209,7 @@ export function useUploadQueue({
           const message =
             err instanceof Error ? err.message : '上传失败，请重试';
 
-          applyTasks((prev) =>
-            prev.map((t) =>
-              t.id === task.id
-                ? {
-                    ...t,
-                    status: 'failed',
-                    speedBytesPerSec: 0,
-                    etaSecs: null,
-                    error: message,
-                  }
-                : t,
-            ),
-          );
+          applyTasks((prev) => upsertFailedTask(prev, task.id, message));
           callbacksRef.current.onToast('error', `上传失败：${task.fileName}`, message);
         })
         .finally(() => {

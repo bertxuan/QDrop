@@ -68,9 +68,16 @@ export function appendAuthQuery(rawUrl: string, extraParams?: Record<string, str
   return `${url.pathname}${url.search}`;
 }
 
-export function getDownloadUrl(item: RoomItem): string {
+let downloadSeq = 0;
+
+export function getDownloadUrl(item: RoomItem, options?: { fresh?: boolean }): string {
   const base = item.fileMeta?.downloadUrl || `/files/${encodeURIComponent(item.id)}`;
-  return appendAuthQuery(base, { download: '1' });
+  const params: Record<string, string> = { download: '1' };
+  if (options?.fresh) {
+    downloadSeq += 1;
+    params._dl = `${Date.now()}_${downloadSeq}`;
+  }
+  return appendAuthQuery(base, params);
 }
 
 export function getPreviewUrl(item: RoomItem): string {

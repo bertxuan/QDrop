@@ -9,9 +9,10 @@ import {
   Type,
   UploadCloud,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { extractClipboardFiles } from '../lib/clipboard';
 import { isLikelyCode, isLikelyUrl, triggerHaptic } from '../lib/format';
+import { isMobileBrowser } from '../lib/saveImage';
 
 interface DesktopDropSidebarProps {
   disabled: boolean;
@@ -28,6 +29,14 @@ interface DesktopDropSidebarProps {
 }
 
 type KindOption = 'auto' | 'text' | 'link' | 'code';
+
+function hasExternalFileDrag(
+  dataTransfer: DataTransfer | null | undefined,
+  internalDrag: boolean,
+): boolean {
+  if (internalDrag || !dataTransfer || !dataTransfer.types) return false;
+  return Array.from(dataTransfer.types).includes('Files');
+}
 
 export function DesktopDropSidebar({
   disabled,
@@ -46,8 +55,71 @@ export function DesktopDropSidebar({
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pasteHintTimerRef = useRef<number | null>(null);
+  const internalDragRef = useRef(false);
+  const dragResetTimerRef = useRef<number | null>(null);
 
   const isLocked = disabled || readOnly;
+  const isMobile = useMemo(() => isMobileBrowser(), []);
+
+  // 屏蔽页面内元素自拖拽（如误拖房间图片），仅响应外部本地文件拖入
+  useEffect(() => {
+    if (isMobile) return;
+
+    const clearPendingReset = () => {
+      if (dragResetTimerRef.current !== null) {
+        window.clearTimeout(dragResetTimerRef.current);
+        dragResetTimerRef.current = null;
+      }
+    };
+
+    const handlePointerDown = () => {
+      clearPendingReset();
+      internalDragRef.current = false;
+    };
+
+    const handleWindowDragStart = (e: DragEvent) => {
+      // 已被组件 cancel（如 ImageLightbox 的 onDragStart preventDefault）时不会触发 dragend，绝不可置为 true
+      if (e.defaultPrevented) return;
+      clearPendingReset();
+      internalDragRef.current = true;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (internalDragRef.current && e.buttons === 0) {
+        clearPendingReset();
+        internalDragRef.current = false;
+      }
+    };
+
+    const handleWindowDragEnd = () => {
+      clearPendingReset();
+      internalDragRef.current = false;
+    };
+
+    const handleWindowDrop = () => {
+      clearPendingReset();
+      dragResetTimerRef.current = window.setTimeout(() => {
+        dragResetTimerRef.current = null;
+        internalDragRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('pointermove', handlePointerMove, true);
+    window.addEventListener('dragstart', handleWindowDragStart);
+    window.addEventListener('dragend', handleWindowDragEnd, true);
+    window.addEventListener('drop', handleWindowDrop, true);
+
+    return () => {
+      clearPendingReset();
+      internalDragRef.current = false;
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('pointermove', handlePointerMove, true);
+      window.removeEventListener('dragstart', handleWindowDragStart);
+      window.removeEventListener('dragend', handleWindowDragEnd, true);
+      window.removeEventListener('drop', handleWindowDrop, true);
+    };
+  }, [isMobile]);
 
   // 文本域随输入/粘贴自动舒展高度
   useEffect(() => {
@@ -86,23 +158,37 @@ export function DesktopDropSidebar({
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (isLocked) return;
+    if (isMobile || isLocked) return;
+    if (!hasExternalFileDrag(e.dataTransfer, internalDragRef.current)) {
+      if (dragging) setDragging(false);
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     if (!dragging) setDragging(true);
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (isMobile) return;
     const related = e.relatedTarget as Node | null;
     if (related && e.currentTarget.contains(related)) return;
     setDragging(false);
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (isMobile) return;
+    const wasInternal = internalDragRef.current;
+    internalDragRef.current = false;
+    setDragging(false);
+    if (isLocked || !hasExternalFileDrag(e.dataTransfer, wasInternal)) {
+      if (wasInternal) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
-    setDragging(false);
-    if (isLocked) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       triggerHaptic(10);
       onUploadFiles(e.dataTransfer.files);
@@ -210,9 +296,9 @@ export function DesktopDropSidebar({
               fileInputRef.current?.click();
             }
           }}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
+          onDragOver={isMobile ? undefined : handleDragOver}
+          onDragLeave={isMobile ? undefined : handleDragLeave}
+          onDrop={isMobile ? undefined : handleDrop}
           className={`flex flex-col items-center justify-center rounded-[18px] border border-dashed px-4 py-7 text-center transition-all duration-200 ${
             isLocked ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:opacity-95'
           }`}

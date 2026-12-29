@@ -177,26 +177,36 @@ export function UploadQueuePanel({
                 <button
                   type="button"
                   onClick={onRetryAllFailed}
-                  className="pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold text-white"
+                  className="pressable inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold text-white"
                   style={{ background: 'var(--status-danger)' }}
                 >
-                  <RotateCcw className="h-3 w-3" />
+                  <RotateCcw className="h-3 w-3 shrink-0" />
                   全部重试
                 </button>
               )}
               <button
                 type="button"
                 onClick={onClearFailed}
-                aria-label="忽略全部失败提示"
-                className="pressable flex h-6.5 w-6.5 items-center justify-center rounded-full"
-                style={{ color: 'var(--text-secondary)' }}
+                aria-label={failedTasks.length > 1 ? '清除全部失败提示' : '关闭失败提示'}
+                className={`pressable inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-full text-[11px] font-semibold ${
+                  failedTasks.length > 1 ? 'gap-1 px-2.5' : 'w-7'
+                }`}
+                style={{
+                  background: 'var(--bg-surface)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-subtle)',
+                }}
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3.5 w-3.5 shrink-0" />
+                {failedTasks.length > 1 && <span>清除</span>}
               </button>
             </div>
           </div>
 
-          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div
+            className="max-h-[42vh] divide-y overflow-y-auto overscroll-contain"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
             {failedTasks.map((task) => (
               <div
                 key={task.id}
@@ -217,13 +227,13 @@ export function UploadQueuePanel({
                 <button
                   type="button"
                   onClick={() => onRetry(task.id)}
-                  className="pressable inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                  className="pressable inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold"
                   style={{
                     background: 'var(--status-danger-bg)',
                     color: 'var(--status-danger)',
                   }}
                 >
-                  <RotateCcw className="h-3 w-3" />
+                  <RotateCcw className="h-3 w-3 shrink-0" />
                   重试
                 </button>
                 <button
@@ -231,7 +241,10 @@ export function UploadQueuePanel({
                   onClick={() => onDismiss(task.id)}
                   aria-label={`移除 ${task.fileName}`}
                   className="pressable flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
-                  style={{ color: 'var(--text-tertiary)' }}
+                  style={{
+                    background: 'var(--bg-inset)',
+                    color: 'var(--text-secondary)',
+                  }}
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>

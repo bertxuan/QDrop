@@ -1,4 +1,5 @@
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
 import type { ToastMessage } from '../types';
 
 interface ToastStackProps {
@@ -16,8 +17,11 @@ const COLOR_MAP = {
 export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
   if (toasts.length === 0) return null;
 
-  return (
-    <div className="pt-safe pointer-events-none fixed inset-x-0 top-[76px] z-[60] flex flex-col items-center gap-2 px-4">
+  const node = (
+    <div
+      className="pointer-events-none fixed inset-x-0 z-[90] flex flex-col items-center gap-2 px-4"
+      style={{ top: 'calc(env(safe-area-inset-top, 0px) + 68px)' }}
+    >
       {toasts.map((toast) => {
         const meta = COLOR_MAP[toast.level];
         const Icon = meta.icon;
@@ -50,4 +54,6 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
       })}
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
 }

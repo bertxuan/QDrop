@@ -1,4 +1,4 @@
-import { Camera, FolderOpen, ImagePlus, MessageSquarePlus, Send } from 'lucide-react';
+import { Camera, FolderOpen, ImagePlus, MessageSquarePlus } from 'lucide-react';
 import { useRef } from 'react';
 import { triggerHaptic } from '../lib/format';
 
@@ -6,14 +6,12 @@ interface BottomDockProps {
   disabled: boolean;
   onSelectFiles: (files: FileList) => void;
   onOpenTextComposer: () => void;
-  onOpenFlickStage?: () => void;
 }
 
 export function BottomDock({
   disabled,
   onSelectFiles,
   onOpenTextComposer,
-  onOpenFlickStage,
 }: BottomDockProps) {
   const albumInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -65,30 +63,6 @@ export function BottomDock({
       />
 
       <div className="mx-auto max-w-[680px] px-4 pb-3 pt-4">
-        {/* 精致「隔空甩传」飞翼入口胶囊 */}
-        {!disabled && onOpenFlickStage && (
-          <div className="mb-2 flex justify-center">
-            <button
-              type="button"
-              onClick={() => {
-                triggerHaptic(10);
-                onOpenFlickStage();
-              }}
-              className="pressable pointer-events-auto inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[11.5px] font-semibold backdrop-blur-xl"
-              style={{
-                background: 'var(--bg-dock)',
-                color: 'var(--text-brand)',
-                border: '1px solid var(--border-brand)',
-                boxShadow: 'var(--shadow-md), var(--inner-glow)',
-                WebkitBackdropFilter: 'blur(20px) saturate(165%)',
-              }}
-            >
-              <Send className="h-3.5 w-3.5 -rotate-45" />
-              <span>隔空甩传</span>
-            </button>
-          </div>
-        )}
-
         <div
           className="pointer-events-auto grid grid-cols-4 gap-1.5 rounded-[26px] p-2 backdrop-blur-xl"
           style={{

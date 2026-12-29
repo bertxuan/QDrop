@@ -412,63 +412,6 @@ export function playConnectChord(): void {
 }
 
 /**
- * 上滑隔空甩传微风「咻」——滤波白噪声 + 上扬正弦气流滑音。
- */
-export function playFlickLaunch(): void {
-  withRunningContext((ctx) => {
-    const now = ctx.currentTime;
-    const duration = 0.26;
-
-    // 1) 轻柔上扬气流滑音
-    const osc = ctx.createOscillator();
-    const oscGain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(280, now);
-    osc.frequency.exponentialRampToValueAtTime(1180, now + 0.19);
-    osc.frequency.exponentialRampToValueAtTime(1420, now + duration);
-
-    oscGain.gain.setValueAtTime(0.0001, now);
-    oscGain.gain.linearRampToValueAtTime(0.1, now + 0.035);
-    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-
-    osc.connect(oscGain);
-    oscGain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + duration + 0.02);
-
-    // 2) 短促带通噪声风尾
-    const sampleRate = ctx.sampleRate || 44100;
-    const frameCount = Math.max(1, Math.floor(sampleRate * 0.22));
-    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < frameCount; i += 1) {
-      data[i] = Math.random() * 2 - 1;
-    }
-
-    const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.Q.setValueAtTime(2.4, now);
-    filter.frequency.setValueAtTime(900, now);
-    filter.frequency.exponentialRampToValueAtTime(3400, now + 0.2);
-
-    const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(0.0001, now);
-    nGain.gain.linearRampToValueAtTime(0.09, now + 0.03);
-    nGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
-
-    noise.connect(filter);
-    filter.connect(nGain);
-    nGain.connect(ctx.destination);
-
-    noise.start(now);
-    noise.stop(now + 0.23);
-  });
-}
-
-/**
  * 上传成功 / 收到新条目清脆水滴轻响。
  */
 export function playSoftChime(): void {

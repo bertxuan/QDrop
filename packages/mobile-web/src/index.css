@@ -14,7 +14,6 @@
   --bg-surface-solid: #101D30;
   --bg-inset: rgba(10, 18, 30, 0.44);
   --bg-overlay: rgba(6, 12, 22, 0.58);
-  --flick-backdrop: rgba(6, 13, 24, 0.82);
 
   --border-subtle: rgba(186, 220, 255, 0.09);
   --border-default: rgba(186, 220, 255, 0.14);
@@ -77,7 +76,6 @@
   --bg-surface-solid: #FFFFFF;
   --bg-inset: rgba(212, 230, 245, 0.56);
   --bg-overlay: rgba(11, 27, 46, 0.30);
-  --flick-backdrop: rgba(232, 244, 252, 0.92);
 
   --border-subtle: rgba(15, 76, 129, 0.10);
   --border-default: rgba(15, 76, 129, 0.15);
@@ -149,22 +147,22 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-html,
-body,
-#root {
+html {
+  overflow-x: clip;
+  overscroll-behavior-y: contain;
+  min-height: 100%;
+  background-color: var(--bg-canvas);
+}
+
+body {
+  margin: 0;
   min-height: 100dvh;
   max-width: 100%;
-  overflow-x: hidden;
-  margin: 0;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  overscroll-behavior-y: contain;
-}
-
-body {
   background-image:
     radial-gradient(ellipse 68% 42% at 10% 0%, var(--ambient-a), transparent 60%),
     radial-gradient(ellipse 64% 44% at 92% 6%, var(--ambient-b), transparent 62%),
@@ -172,6 +170,11 @@ body {
     var(--canvas-gradient);
   background-attachment: fixed;
   transition: background-color var(--dur-base) var(--ease-smooth), color var(--dur-base) var(--ease-smooth);
+}
+
+#root {
+  min-height: 100dvh;
+  width: 100%;
 }
 
 .font-mono-num {
@@ -197,18 +200,6 @@ body {
   background: var(--bg-surface-lite);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-sm), var(--inner-glow);
-}
-
-/* 大列表离屏跳过绘制/布局优化 */
-.qdrop-list-item {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 108px;
-}
-
-.qdrop-list-item:hover,
-.qdrop-list-item:active,
-.qdrop-list-item.pulse-wave-item-highlight {
-  content-visibility: visible;
 }
 
 .glass-elevated {
@@ -592,41 +583,6 @@ body {
   will-change: transform;
 }
 
-/* ========== 隔空甩传彗星尾迹与引导微动 ========== */
-@keyframes qdrop-comet-streak {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, 12px, 0) scaleY(0.25);
-  }
-  26% {
-    opacity: 0.95;
-    transform: translate3d(0, -14vh, 0) scaleY(1.15);
-  }
-  100% {
-    opacity: 0;
-    transform: translate3d(0, -108vh, 0) scaleY(0.45);
-  }
-}
-
-@keyframes qdrop-flick-cue {
-  0%, 100% {
-    transform: translateY(0);
-    opacity: 0.65;
-  }
-  50% {
-    transform: translateY(-4px);
-    opacity: 1;
-  }
-}
-
-.animate-comet-streak {
-  animation: qdrop-comet-streak 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-.animate-flick-cue {
-  animation: qdrop-flick-cue 1.9s ease-in-out infinite;
-}
-
 .progress-shimmer {
   position: relative;
   overflow: hidden;
@@ -658,7 +614,6 @@ body {
   .aurora-connect-veil,
   .aurora-connect-rim,
   .aurora-echo-veil,
-  .animate-comet-streak,
   .pulse-wave-edge-frame,
   .pulse-wave-top-arc,
   .pulse-wave-top-rim,

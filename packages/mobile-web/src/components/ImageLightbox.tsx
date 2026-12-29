@@ -1,21 +1,44 @@
 import type { RoomItem } from '@qdrop/shared-types';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
+  Hand,
+  ImageDown,
+  Loader2,
   RotateCw,
   Share2,
   X,
 } from 'lucide-react';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getDownloadUrl, getPreviewUrl, getThumbnailUrl } from '../lib/api';
 import { formatBytes, triggerHaptic } from '../lib/format';
+import {
+  isAndroid,
+  isInAppBrowser,
+  isIOS,
+  isMobileBrowser,
+  isSecureShareCapable,
+  isSvgItem,
+  markImageDownloaded,
+  prefetchImageFile,
+  resolveImageMime,
+  resolveNormalizedImageFileName,
+  saveImageToPhotos,
+} from '../lib/saveImage';
 
 interface ImageLightboxProps {
   images: RoomItem[];
   activeIndex: number | null;
   onChangeIndex: (index: number) => void;
   onClose: () => void;
+  onToast?: (
+    level: 'success' | 'error' | 'info' | 'warning',
+    title: string,
+    description?: string,
+  ) => void;
 }
 
 interface ViewState {
@@ -35,6 +58,7 @@ type GestureAxis = 'none' | 'pan' | 'swipe-x' | 'dismiss-y' | 'pinch';
 
 interface ActiveGesture {
   axis: GestureAxis;
+  startTime: number;
   startX: number;
   startY: number;
   startTx: number;
@@ -56,6 +80,8 @@ const SPRING_TRANSITION = 'transform 280ms cubic-bezier(0.22, 1, 0.36, 1)';
 const BACKDROP_TRANSITION = 'opacity 280ms cubic-bezier(0.22, 1, 0.36, 1)';
 const DOUBLE_TAP_WINDOW_MS = 280;
 const DOUBLE_TAP_MAX_DIST_PX = 24;
+const MAX_TAP_DURATION_MS = 450;
+const STALE_POINTER_MS = 2000;
 const DOUBLE_TAP_TARGET_SCALE = 2.5;
 const PINCH_MIN_SCALE = 0.72;
 const PINCH_MAX_SCALE = 4.5;
@@ -178,7 +204,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
     }
   }, [active]);
 
-  const src = fallback ? getPreviewUrl(item) : getThumbnailUrl(item, 140);
+  const src = fallback ? getPreviewUrl(item) : getThumbnailUrl(item, 320);
 
   return (
     <button
@@ -199,10 +225,11 @@ const FilmstripThumb = memo(function FilmstripThumb({
       <img
         src={src}
         alt=""
-        loading="lazy"
         decoding="async"
         draggable={false}
-        onError={() => setFallback(true)}
+        onError={() => {
+          if (!fallback) setFallback(true);
+        }}
         className="h-full w-full object-cover"
       />
     </button>
@@ -214,6 +241,7 @@ export function ImageLightbox({
   activeIndex,
   onChangeIndex,
   onClose,
+  onToast,
 }: ImageLightboxProps) {
   const isOpen =
     activeIndex !== null &&
@@ -224,8 +252,23 @@ export function ImageLightbox({
   const canPrev = isOpen && activeIndex > 0;
   const canNext = isOpen && activeIndex < images.length - 1;
 
-  const canNativeShare =
-    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+  const envFlags = useMemo(() => {
+    const mobile = isMobileBrowser();
+    const ios = isIOS();
+    const android = isAndroid();
+    const inApp = isInAppBrowser();
+    const secureShare = isSecureShareCapable();
+    return {
+      mobile,
+      ios,
+      android,
+      inApp,
+      secureShare,
+      longPressGuideOnly: mobile && (inApp || !secureShare),
+      desktopNativeShare:
+        !mobile && typeof navigator !== 'undefined' && typeof navigator.share === 'function',
+    };
+  }, []);
 
   // DOM 引用
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -237,7 +280,10 @@ export function ImageLightbox({
   const stageSizeRef = useRef<{ vw: number; vh: number }>({ vw: 390, vh: 844 });
   const naturalRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pointerLastSeenRef = useRef<Map<number, number>>(new Map());
+  const capturedPointersRef = useRef<Set<number>>(new Set());
   const gestureRef = useRef<ActiveGesture | null>(null);
+  const singleUseTriggeredIdsRef = useRef<Set<string>>(new Set());
   const lastTapRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const switchIndexRef = useRef(onChangeIndex);
@@ -245,25 +291,101 @@ export function ImageLightbox({
   const activeIndexRef = useRef(activeIndex);
   const imagesLenRef = useRef(images.length);
   const sharingRef = useRef(false);
+  const savingRef = useRef(false);
+  const savedTimerRef = useRef<number | null>(null);
+  const downloadEpochTimerRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
 
   switchIndexRef.current = onChangeIndex;
   closeRef.current = onClose;
   activeIndexRef.current = activeIndex;
   imagesLenRef.current = images.length;
 
-  // React 状态（仅在布局尺寸变化、倍率显示变化、工具栏显隐或分享状态变化时更新）
+  // React 状态（仅在布局尺寸变化、倍率显示变化、工具栏显隐或保存/分享状态变化时更新）
   const [stageSize, setStageSize] = useState<{ vw: number; vh: number }>({ vw: 390, vh: 844 });
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [rotationState, setRotationState] = useState(0);
   const [displayScale, setDisplayScale] = useState(1);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [sharing, setSharing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [justSaved, setJustSaved] = useState(false);
+  const [downloadEpoch, setDownloadEpoch] = useState(0);
+
+  const clearSavedTimer = useCallback(() => {
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
+  }, []);
+
+  const clearDownloadEpochTimer = useCallback(() => {
+    if (downloadEpochTimerRef.current !== null) {
+      window.clearTimeout(downloadEpochTimerRef.current);
+      downloadEpochTimerRef.current = null;
+    }
+  }, []);
+
+  const flashJustSaved = useCallback(() => {
+    clearSavedTimer();
+    setJustSaved(true);
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null;
+      if (!unmountedRef.current) {
+        setJustSaved(false);
+      }
+    }, 1200);
+  }, [clearSavedTimer]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      clearSavedTimer();
+      clearDownloadEpochTimer();
+    };
+  }, [clearSavedTimer, clearDownloadEpochTimer]);
+
+  useEffect(() => {
+    clearSavedTimer();
+    clearDownloadEpochTimer();
+    setJustSaved(false);
+  }, [current?.id, clearSavedTimer, clearDownloadEpochTimer]);
+
+  const currentId = current?.id;
+  const currentDownloadBaseUrl = current?.fileMeta?.downloadUrl;
+  const freshDownloadUrl = useMemo(() => {
+    if (!current) return '';
+    void downloadEpoch;
+    void currentDownloadBaseUrl;
+    return getDownloadUrl(current, { fresh: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentId, currentDownloadBaseUrl, downloadEpoch]);
 
   const clearSingleTapTimer = useCallback(() => {
     if (singleTapTimerRef.current !== null) {
       window.clearTimeout(singleTapTimerRef.current);
       singleTapTimerRef.current = null;
     }
+  }, []);
+
+  const resetAllPointers = useCallback(() => {
+    const stage = stageRef.current;
+    if (stage) {
+      for (const pid of capturedPointersRef.current) {
+        try {
+          if (stage.hasPointerCapture(pid)) {
+            stage.releasePointerCapture(pid);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    capturedPointersRef.current.clear();
+    pointersRef.current.clear();
+    pointerLastSeenRef.current.clear();
+    gestureRef.current = null;
   }, []);
 
   const syncDomTransform = useCallback(
@@ -324,8 +446,7 @@ export function ImageLightbox({
     if (!isOpen || !current) return;
     clearSingleTapTimer();
     lastTapRef.current = null;
-    pointersRef.current.clear();
-    gestureRef.current = null;
+    resetAllPointers();
 
     const metaW = current.fileMeta?.width ?? 0;
     const metaH = current.fileMeta?.height ?? 0;
@@ -335,7 +456,25 @@ export function ImageLightbox({
     setDisplayScale(1);
     viewRef.current = { scale: 1, tx: 0, ty: 0, rotation: 0 };
     syncDomTransform(viewRef.current, false, 1);
-  }, [activeIndex, isOpen, current?.id, clearSingleTapTimer, syncDomTransform]);
+  }, [activeIndex, isOpen, current?.id, clearSingleTapTimer, resetAllPointers, syncDomTransform]);
+
+  // 防止长按弹出系统菜单、切后台或窗口失焦后遗留僵尸 pointer 导致后续单指误变双指捏合
+  useEffect(() => {
+    if (!isOpen) return;
+    const onBlur = () => resetAllPointers();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        resetAllPointers();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      resetAllPointers();
+    };
+  }, [isOpen, resetAllPointers]);
 
   // 每次重新打开灯箱时恢复工具栏可见
   useEffect(() => {
@@ -343,6 +482,47 @@ export function ImageLightbox({
       setChromeVisible(true);
     }
   }, [isOpen]);
+
+  // 灯箱开启期间临时把系统状态栏 / html / body 背景切换为纯黑，彻底消除顶部刘海/灵动岛露底色断层
+  useEffect(() => {
+    if (!isOpen) return;
+    const metaEl = document.getElementById('theme-color-meta') as HTMLMetaElement | null;
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtmlBg = html.style.backgroundColor;
+    const prevBodyBg = body.style.backgroundColor;
+    const prevBodyBgImage = body.style.backgroundImage;
+    const prevOverscroll = html.style.overscrollBehavior;
+    const prevHtmlOverflow = html.style.overflow;
+    const prevBodyOverflow = body.style.overflow;
+
+    if (metaEl) metaEl.setAttribute('content', '#000000');
+    html.style.backgroundColor = '#000000';
+    body.style.backgroundColor = '#000000';
+    body.style.backgroundImage = 'none';
+    html.style.overscrollBehavior = 'none';
+    html.style.overflow = 'hidden';
+    body.style.overflow = 'hidden';
+
+    return () => {
+      if (metaEl) {
+        const isLight = html.getAttribute('data-theme') === 'light';
+        metaEl.setAttribute('content', isLight ? '#F8FCFF' : '#091220');
+      }
+      html.style.backgroundColor = prevHtmlBg;
+      body.style.backgroundColor = prevBodyBg;
+      body.style.backgroundImage = prevBodyBgImage;
+      html.style.overscrollBehavior = prevOverscroll;
+      html.style.overflow = prevHtmlOverflow;
+      body.style.overflow = prevBodyOverflow;
+    };
+  }, [isOpen]);
+
+  // HTTPS 移动端打开/切图时后台预取当前原图 File（<= 25MB，LRU 最多 3 张），供点击瞬间 0ms 调起系统分享
+  useEffect(() => {
+    if (!isOpen || !current || !envFlags.mobile || !envFlags.secureShare) return;
+    prefetchImageFile(current);
+  }, [isOpen, current, envFlags.mobile, envFlags.secureShare]);
 
   // 邻图原图预加载（停稳 140ms 后仅预加载 ±1 张且体积 <= 15 MB）
   useEffect(() => {
@@ -491,11 +671,9 @@ export function ImageLightbox({
     return () => stage.removeEventListener('wheel', onWheel);
   }, [isOpen, commitView, getCurrentFit, getStageCenter]);
 
-  // 锁定页面滚动 + 键盘快捷键
+  // 键盘快捷键
   useEffect(() => {
     if (!isOpen || activeIndex === null) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -559,7 +737,6 @@ export function ImageLightbox({
 
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
       clearSingleTapTimer();
     };
@@ -590,6 +767,7 @@ export function ImageLightbox({
 
     gestureRef.current = {
       axis: 'pinch',
+      startTime: nowTs,
       startX: midX,
       startY: midY,
       startTx: v.tx,
@@ -608,21 +786,49 @@ export function ImageLightbox({
     };
   };
 
-  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-
+  const capturePointerIfNeeded = (el: HTMLDivElement, pointerId: number) => {
+    if (capturedPointersRef.current.has(pointerId)) return;
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      el.setPointerCapture(pointerId);
+      capturedPointersRef.current.add(pointerId);
     } catch {
       // ignore unsupported capture
     }
+  };
 
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    // 清理可能被系统菜单/手势中断吞掉 pointerup 的残留僵尸指针
+    if (!gestureRef.current && pointersRef.current.size > 0) {
+      resetAllPointers();
+    } else if (pointersRef.current.size > 0) {
+      for (const [pid, lastTs] of Array.from(pointerLastSeenRef.current.entries())) {
+        if (pid !== e.pointerId && e.timeStamp - lastTs > STALE_POINTER_MS) {
+          try {
+            if (e.currentTarget.hasPointerCapture(pid)) {
+              e.currentTarget.releasePointerCapture(pid);
+            }
+          } catch {
+            // ignore
+          }
+          capturedPointersRef.current.delete(pid);
+          pointersRef.current.delete(pid);
+          pointerLastSeenRef.current.delete(pid);
+        }
+      }
+    }
+
+    // 关键：不在 pointerdown 立即调用 setPointerCapture，确保静止长按 <img> 时
+    // iOS/Android 100% 原生弹出「存储到“照片”」/「保存图片」菜单；真实移动超过 8px 或双指按下时再捕获
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pointerLastSeenRef.current.set(e.pointerId, e.timeStamp);
 
     if (pointersRef.current.size === 1) {
       const v = viewRef.current;
       gestureRef.current = {
         axis: v.scale > ZOOM_THRESHOLD ? 'pan' : 'none',
+        startTime: e.timeStamp,
         startX: e.clientX,
         startY: e.clientY,
         startTx: v.tx,
@@ -640,6 +846,9 @@ export function ImageLightbox({
         samples: [{ x: e.clientX, y: e.clientY, t: e.timeStamp }],
       };
     } else if (pointersRef.current.size >= 2) {
+      for (const pid of pointersRef.current.keys()) {
+        capturePointerIfNeeded(e.currentTarget, pid);
+      }
       beginPinchFromPointers(e.timeStamp);
     }
   };
@@ -647,12 +856,16 @@ export function ImageLightbox({
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!pointersRef.current.has(e.pointerId)) return;
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pointerLastSeenRef.current.set(e.pointerId, e.timeStamp);
 
     const g = gestureRef.current;
     if (!g) return;
 
     // 双指捏合无级缩放（按双指中点实时锚定）
     if (pointersRef.current.size >= 2) {
+      for (const pid of pointersRef.current.keys()) {
+        capturePointerIfNeeded(e.currentTarget, pid);
+      }
       if (g.axis !== 'pinch') {
         beginPinchFromPointers(e.timeStamp);
         return;
@@ -693,6 +906,10 @@ export function ImageLightbox({
     const dist = Math.hypot(dx, dy);
     if (dist > g.maxMoveDist) g.maxMoveDist = dist;
     if (dist > 6) g.moved = true;
+    // 真实移动超过 8px 时才锁定指针捕获，不干扰静止长按原图
+    if (dist > 8) {
+      capturePointerIfNeeded(e.currentTarget, e.pointerId);
+    }
 
     g.samples.push({ x: e.clientX, y: e.clientY, t: e.timeStamp });
     const cutoff = e.timeStamp - VELOCITY_WINDOW_MS * 2;
@@ -764,8 +981,10 @@ export function ImageLightbox({
     } catch {
       // ignore
     }
+    capturedPointersRef.current.delete(e.pointerId);
 
     pointersRef.current.delete(e.pointerId);
+    pointerLastSeenRef.current.delete(e.pointerId);
     const g = gestureRef.current;
     if (!g) return;
 
@@ -776,6 +995,7 @@ export function ImageLightbox({
       if (v.scale > ZOOM_THRESHOLD && v.scale <= PINCH_SNAP_MAX_SCALE) {
         gestureRef.current = {
           axis: 'pan',
+          startTime: e.timeStamp,
           startX: remaining.x,
           startY: remaining.y,
           startTx: v.tx,
@@ -847,8 +1067,9 @@ export function ImageLightbox({
       return;
     }
 
-    // 2) 判定单击 / 双击
-    if (!cancelled && g.maxMoveDist <= DOUBLE_TAP_MAX_DIST_PX) {
+    // 2) 判定单击 / 双击（校验按压时长，防止长按 500ms+ 松手误藏工具栏或误触发双击放大）
+    const pressDuration = e.timeStamp - g.startTime;
+    if (!cancelled && g.maxMoveDist <= DOUBLE_TAP_MAX_DIST_PX && pressDuration < MAX_TAP_DURATION_MS) {
       const now = e.timeStamp;
       const last = lastTapRef.current;
       if (
@@ -935,9 +1156,9 @@ export function ImageLightbox({
     commitView({ scale: 1, tx: 0, ty: 0, rotation: v.rotation }, true, 1);
   };
 
-  // 原生分享/存相册（仅在支持 navigator.share 的环境展示，HTTP 不报错）
+  // 桌面端原生分享（仅在桌面端且浏览器支持 navigator.share 时展示）
   const handleShare = useCallback(async () => {
-    if (!current || !canNativeShare || sharingRef.current) return;
+    if (!current || !envFlags.desktopNativeShare || sharingRef.current) return;
     sharingRef.current = true;
     setSharing(true);
     triggerHaptic(8);
@@ -965,15 +1186,111 @@ export function ImageLightbox({
       // 用户取消分享或环境不支持文件分享，静默忽略
     } finally {
       sharingRef.current = false;
-      setSharing(false);
+      if (!unmountedRef.current) {
+        setSharing(false);
+      }
     }
-  }, [current, canNativeShare]);
+  }, [current, envFlags.desktopNativeShare]);
+
+  // 移动端智能存相册（无二级套娃浮层，局域网 HTTP / 内置浏览器统一长按当前大图直存相册）
+  const handleSaveToPhotos = useCallback(async () => {
+    if (!current || savingRef.current) return;
+    if (current.singleUse && singleUseTriggeredIdsRef.current.has(current.id)) {
+      onToast?.('warning', '阅后即焚文件已触发保存，完成后将自动销毁');
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    triggerHaptic(10);
+    try {
+      const result = await saveImageToPhotos(current);
+      if (unmountedRef.current) return;
+      if (result.action === 'shared') {
+        flashJustSaved();
+        onToast?.('success', '已完成保存或分享');
+      } else if (result.action === 'open-lightbox-hint') {
+        const hint = envFlags.ios
+          ? '长按当前大图 → 选择「存储到“照片”」'
+          : '长按当前大图 → 选择「下载图片」即可存入相册';
+        onToast?.(
+          'info',
+          result.reason === 'share-fallback' ? '未拉起系统分享，请直接长按大图保存' : hint,
+          result.reason === 'share-fallback' ? hint : undefined,
+        );
+      } else if (result.action === 'downloaded-file') {
+        flashJustSaved();
+        if (current.singleUse) {
+          singleUseTriggeredIdsRef.current.add(current.id);
+          onToast?.('info', '阅后即焚文件已开始保存（完成后将自动销毁）');
+        } else {
+          onToast?.('info', '已开始下载原图文件');
+        }
+      }
+    } finally {
+      savingRef.current = false;
+      if (!unmountedRef.current) {
+        setSaving(false);
+      }
+    }
+  }, [current, envFlags.ios, flashJustSaved, onToast]);
+
+  // 真实 <a> 原生下载：点击当下零同步 state 变更 / 零 DOM 覆写 / 零卸载子节点，兼容 Android Chrome Blink
+  const handleDownloadCurrent = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>, hapticMs: number) => {
+      if (!current) {
+        e.preventDefault();
+        return;
+      }
+      if (current.singleUse && singleUseTriggeredIdsRef.current.has(current.id)) {
+        e.preventDefault();
+        onToast?.('warning', '阅后即焚文件已触发保存，完成后将自动销毁');
+        return;
+      }
+      const isSingleUse = current.singleUse;
+      let alreadyDownloaded = false;
+      if (isSingleUse) {
+        singleUseTriggeredIdsRef.current.add(current.id);
+      } else if (envFlags.android) {
+        alreadyDownloaded = markImageDownloaded(current.id);
+      }
+      triggerHaptic(hapticMs);
+      clearDownloadEpochTimer();
+      downloadEpochTimerRef.current = window.setTimeout(() => {
+        downloadEpochTimerRef.current = null;
+        if (unmountedRef.current) return;
+        setDownloadEpoch((n) => n + 1);
+        if (isSingleUse) {
+          onToast?.('info', '阅后即焚文件已触发下载，完成后将自动销毁');
+        } else if (alreadyDownloaded) {
+          onToast?.('info', '这张图片已下载过，可在相册中查看', '若想另存一份可长按大图保存');
+        } else if (envFlags.android) {
+          onToast?.('success', '已开始下载图片，可在相册中查看');
+        } else if (envFlags.ios) {
+          // Safari 会弹出原生下载确认框，无法得知用户是否点 × 取消，交由系统反馈
+        } else {
+          onToast?.('success', '已开始下载原图');
+        }
+      }, 350);
+    },
+    [current, envFlags.android, envFlags.ios, clearDownloadEpochTimer, onToast],
+  );
+
+  const handleLongPressHintClick = useCallback(() => {
+    triggerHaptic(8);
+    onToast?.(
+      'info',
+      envFlags.ios
+        ? '长按当前大图 → 选择「存储到“照片”」'
+        : '长按当前大图 → 选择「下载图片」即可存入相册',
+    );
+  }, [envFlags.ios, onToast]);
 
   if (!isOpen || !current || activeIndex === null) return null;
 
   const fullSrc = getPreviewUrl(current);
-  const downloadUrl = getDownloadUrl(current);
   const fileName = current.fileMeta?.fileName || current.title || '图片';
+  const normalizedDownloadName = resolveNormalizedImageFileName(current, resolveImageMime(current));
+  const currentIsRaster = !isSvgItem(current);
   const fit = computeFitMetrics(
     naturalSize.w,
     naturalSize.h,
@@ -997,25 +1314,25 @@ export function ImageLightbox({
   const filmEnd = Math.min(images.length, activeIndex + FILMSTRIP_RADIUS + 1);
   const visibleFilmstrip = images.length > 1 ? images.slice(filmStart, filmEnd) : [];
 
-  return (
+  const lightboxNode = (
     <div
-      className="fixed inset-0 z-50 select-none text-white"
+      className="fixed inset-0 z-50 text-white"
       role="dialog"
       aria-modal="true"
       aria-label="图片大图预览"
     >
-      {/* 纯黑蒙层（下滑退出时透明度同步渐隐） */}
+      {/* 纯黑蒙层（扩大至 -inset-16 防移动浏览器地址栏伸缩露边，下滑退出时同步渐隐） */}
       <div
         ref={backdropRef}
         aria-hidden="true"
-        className="absolute inset-0 bg-black"
+        className="fixed -inset-16 bg-black"
         style={{ opacity: 1 }}
       />
 
-      {/* 全屏 GPU 手势舞台 */}
+      {/* 全屏 GPU 手势舞台（不加 select-none，释放 <img> 原生长按菜单） */}
       <div
         ref={stageRef}
-        className="relative flex h-full w-full items-center justify-center overflow-hidden select-none"
+        className="relative flex h-full w-full items-center justify-center overflow-hidden"
         style={{
           touchAction: 'none',
           cursor: isZoomed ? 'grab' : 'default',
@@ -1024,13 +1341,14 @@ export function ImageLightbox({
         onPointerMove={handleStagePointerMove}
         onPointerUp={(e) => handleStagePointerUp(e, false)}
         onPointerCancel={(e) => handleStagePointerUp(e, true)}
+        onContextMenu={() => resetAllPointers()}
       >
         <img
           ref={imgRef}
           key={current.id}
           src={fullSrc}
           alt={fileName}
-          draggable={false}
+          onDragStart={(e) => e.preventDefault()}
           onLoad={(e) => {
             const el = e.currentTarget;
             if (el.naturalWidth > 0 && el.naturalHeight > 0) {
@@ -1038,13 +1356,17 @@ export function ImageLightbox({
               setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
             }
           }}
-          className="block max-w-none max-h-none select-none will-change-transform"
+          className="block max-w-none max-h-none will-change-transform"
           style={{
             width: `${fit.imgBoxW}px`,
             height: `${fit.imgBoxH}px`,
             objectFit: 'contain',
             transformOrigin: 'center center',
             transform: `translate3d(${viewRef.current.tx}px, ${viewRef.current.ty}px, 0) scale(${viewRef.current.scale}) rotate(${viewRef.current.rotation}deg)`,
+            WebkitTouchCallout: 'default',
+            WebkitUserSelect: 'auto',
+            userSelect: 'auto',
+            pointerEvents: 'auto',
           }}
         />
       </div>
@@ -1058,7 +1380,7 @@ export function ImageLightbox({
             onChangeIndex(activeIndex - 1);
           }}
           aria-label="上一张"
-          className={`pressable absolute top-1/2 left-3 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-opacity duration-200 hover:bg-white/22 sm:flex ${
+          className={`pressable select-none absolute top-1/2 left-3 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-opacity duration-200 hover:bg-white/22 sm:flex ${
             chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
           }`}
         >
@@ -1073,7 +1395,7 @@ export function ImageLightbox({
             onChangeIndex(activeIndex + 1);
           }}
           aria-label="下一张"
-          className={`pressable absolute top-1/2 right-3 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-opacity duration-200 hover:bg-white/22 sm:flex ${
+          className={`pressable select-none absolute top-1/2 right-3 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-opacity duration-200 hover:bg-white/22 sm:flex ${
             chromeVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
           }`}
         >
@@ -1081,16 +1403,17 @@ export function ImageLightbox({
         </button>
       )}
 
-      {/* 顶栏（叠加渲染，纯图模式淡隐） */}
+      {/* 顶栏（叠加渲染，纯图模式淡隐；明确内联安全区防止 Tailwind utility 覆盖） */}
       <div
-        className={`pt-safe absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 px-4 pt-3 pb-6 transition-all duration-200 ${
+        className={`select-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 px-4 pb-6 transition-all duration-200 ${
           chromeVisible
             ? 'translate-y-0 opacity-100'
             : 'pointer-events-none -translate-y-2 opacity-0'
         }`}
         style={{
+          paddingTop: 'calc(env(safe-area-inset-top, 0px) + 12px)',
           background:
-            'linear-gradient(to bottom, rgba(0, 0, 0, 0.68) 0%, rgba(0, 0, 0, 0.25) 62%, transparent 100%)',
+            'linear-gradient(to bottom, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.28) 62%, transparent 100%)',
         }}
       >
         <button
@@ -1124,16 +1447,17 @@ export function ImageLightbox({
         </div>
       </div>
 
-      {/* 底栏（胶片缩略图条 + 实用工具条，纯图模式淡隐） */}
+      {/* 底栏（胶片缩略图条 + 实用工具条，纯图模式淡隐；明确内联安全区） */}
       <div
-        className={`pb-safe absolute inset-x-0 bottom-0 z-20 px-3 pt-10 pb-3 transition-all duration-200 sm:px-4 sm:pb-4 ${
+        className={`select-none absolute inset-x-0 bottom-0 z-20 px-3 pt-10 transition-all duration-200 sm:px-4 ${
           chromeVisible
             ? 'translate-y-0 opacity-100'
             : 'pointer-events-none translate-y-3 opacity-0'
         }`}
         style={{
+          paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)',
           background:
-            'linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.34) 68%, transparent 100%)',
+            'linear-gradient(to top, rgba(0, 0, 0, 0.80) 0%, rgba(0, 0, 0, 0.34) 68%, transparent 100%)',
         }}
       >
         <div className="mx-auto flex max-w-[720px] flex-col gap-2.5">
@@ -1181,39 +1505,118 @@ export function ImageLightbox({
               </div>
             </div>
 
-            {/* 右：分享/存相册 + 保存原图 */}
+            {/* 右：移动端存相册 / 长按引导；桌面端维持保存原图 */}
             <div className="flex shrink-0 items-center gap-2">
-              {canNativeShare && (
-                <button
-                  type="button"
-                  onClick={() => void handleShare()}
-                  disabled={sharing}
-                  aria-label="分享或存入相册"
-                  className="pressable inline-flex h-9 items-center gap-1 rounded-full bg-white/14 px-3 text-[12.5px] font-medium text-white hover:bg-white/22 disabled:opacity-60"
-                >
-                  <Share2 className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">分享/存相册</span>
-                  <span className="sm:hidden">分享</span>
-                </button>
-              )}
+              {envFlags.mobile ? (
+                currentIsRaster ? (
+                  envFlags.longPressGuideOnly ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleLongPressHintClick}
+                        aria-label="长按图片存相册"
+                        className="pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold text-white"
+                        style={{
+                          background: 'var(--brand-gradient-soft)',
+                          border: '1px solid var(--border-brand)',
+                        }}
+                      >
+                        <Hand className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--brand-cyan)' }} />
+                        <span>长按图片存相册</span>
+                      </button>
 
-              <a
-                href={downloadUrl}
-                download={fileName}
-                onClick={() => triggerHaptic(12)}
-                className="pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold text-white sm:px-4"
-                style={{
-                  background: 'var(--brand-gradient)',
-                  boxShadow: 'var(--shadow-brand)',
-                }}
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>保存原图</span>
-              </a>
+                      <a
+                        href={freshDownloadUrl}
+                        download={normalizedDownloadName}
+                        title="下载原文件"
+                        aria-label="下载原文件"
+                        onClick={(e) => handleDownloadCurrent(e, 10)}
+                        className="pressable flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/12 text-white/85 hover:bg-white/20"
+                      >
+                        <Download className="h-4 w-4" />
+                      </a>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveToPhotos()}
+                      disabled={saving}
+                      aria-label="保存到相册"
+                      className="pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold text-white disabled:opacity-70 sm:px-4"
+                      style={{
+                        background: 'var(--brand-gradient)',
+                        boxShadow: 'var(--shadow-brand)',
+                      }}
+                    >
+                      {saving ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>处理中</span>
+                        </>
+                      ) : justSaved ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" />
+                          <span>已保存</span>
+                        </>
+                      ) : (
+                        <>
+                          <ImageDown className="h-3.5 w-3.5" />
+                          <span>存相册</span>
+                        </>
+                      )}
+                    </button>
+                  )
+                ) : (
+                  <a
+                    href={freshDownloadUrl}
+                    download={normalizedDownloadName}
+                    onClick={(e) => handleDownloadCurrent(e, 12)}
+                    className="pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold text-white sm:px-4"
+                    style={{
+                      background: 'var(--brand-gradient)',
+                      boxShadow: 'var(--shadow-brand)',
+                    }}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>下载文件</span>
+                  </a>
+                )
+              ) : (
+                <>
+                  {envFlags.desktopNativeShare && (
+                    <button
+                      type="button"
+                      onClick={() => void handleShare()}
+                      disabled={sharing}
+                      aria-label="分享图片"
+                      className="pressable inline-flex h-9 items-center gap-1 rounded-full bg-white/14 px-3 text-[12.5px] font-medium text-white hover:bg-white/22 disabled:opacity-60"
+                    >
+                      <Share2 className="h-3.5 w-3.5" />
+                      <span>分享</span>
+                    </button>
+                  )}
+
+                  <a
+                    href={freshDownloadUrl}
+                    download={normalizedDownloadName}
+                    onClick={(e) => handleDownloadCurrent(e, 12)}
+                    className="pressable inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold text-white sm:px-4"
+                    style={{
+                      background: 'var(--brand-gradient)',
+                      boxShadow: 'var(--shadow-brand)',
+                    }}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>保存原图</span>
+                  </a>
+                </>
+              )}
             </div>
           </div>
         </div>
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(lightboxNode, document.body) : lightboxNode;
 }
