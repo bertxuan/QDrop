@@ -152,13 +152,8 @@ try {
     Write-Step '4/9 构建手机端 H5 (@qdrop/mobile-web)'
     Invoke-Checked -FilePath 'pnpm' -Arguments @('--filter', '@qdrop/mobile-web', 'build')
 
-    # 5. 构建 desktop 前端（非 PortableOnly 时交由 tauri build 的 beforeBuildCommand 统一执行，避免重复构建）
-    if ($PortableOnly) {
-        Write-Step '5/9 构建桌面端前端 (@qdrop/desktop)'
-        Invoke-Checked -FilePath 'pnpm' -Arguments @('--filter', '@qdrop/desktop', 'build')
-    } else {
-        Write-Step '5/9 跳过独立 desktop 前端构建（将在 tauri build 中通过 beforeBuildCommand 构建一次）'
-    }
+    # 5. 构建 desktop 前端（统一交由 Step 9 tauri build 的 beforeBuildCommand 构建一次，避免重复构建）
+    Write-Step '5/9 跳过独立 desktop 前端构建（将在 tauri build 中通过 beforeBuildCommand 构建一次）'
 
     # 6. 工作区单元测试
     if (-not $SkipTests) {
@@ -179,8 +174,8 @@ try {
     # 9. 构建桌面端 Release / 安装包
     $bundleDir = Join-Path $repoRoot 'target\release\bundle'
     if ($PortableOnly) {
-        Write-Step '9/9 构建便携版 qdrop-desktop.exe (-PortableOnly)'
-        Invoke-Checked -FilePath 'cargo' -Arguments @('build', '--release', '-p', 'qdrop-desktop')
+        Write-Step '9/9 构建便携版 qdrop-desktop.exe (-PortableOnly / tauri build --no-bundle)'
+        Invoke-Checked -FilePath 'pnpm' -Arguments @('--filter', '@qdrop/desktop', 'tauri', 'build', '--no-bundle')
     } else {
         Write-Step '9/9 构建桌面端 Release 与 MSI/NSIS 安装包 (tauri build)'
         if (Test-Path -LiteralPath $bundleDir) {

@@ -2,6 +2,28 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本（SemVer）](https://semver.org/lang/zh-CN/)。
 
+## [1.0.2] - 2026-12-30
+
+### 优化与新增（Changed & Added）
+- **QDrop 悬浮舱点击常驻与四周柔和光晕**：取消收起态悬停误展与展开态移出自动收回，改为纯点击展开常驻（保留拖入文件自动展舱）；顶栏新增亮/暗双主题高辨识度「收起」胶囊按钮；收起态透明窗口扩至 `108×144` 并收敛柔和四周呼吸光晕，彻底消除光晕矩形切边。
+- **双端高清预览图与长列表零截断**：后端缩略图分档升至 `1440`，中小型原图截图（`w >= 720` 时 ≤ 4 MB、≤ 2560×4096）零损原样透传，超大图采用 `FilterType::CatmullRom` 高质量缩放、透明 PNG 白底合成与 `JPEG quality=88`（缓存版本号 `v2`）；手机端常规房间列表直接直出原图，双端对超宽截图改用 `object-contain` 完整呈现，并移除导致长列表滚动上半截截断与图片不加载的 `content-visibility: auto` 与列表 `loading="lazy"`。
+- **移动端 H5 诚实交互与极致减法（「少即是多」）**：
+  - 全屏大图预览改用 `createPortal` + 动态纯黑 `#theme-color-meta`/`html`/`body` 背景消除顶部露色断层，延迟 `setPointerCapture` 释放 iOS/Android 原生长按高清存相册（含僵尸指针清理与 `< 450ms` 点击时长防误触）；
+  - 统一局域网 HTTP 下 Android/iOS 图片保存交互为原生 `<a download>` 下载文件 + 长按存相册引导（非重复下载与 Android 重复下载均提供延后温和提示，iOS 交由 Safari 原生弹窗不误报）；
+  - 实时协作双端「导出」新增极简毛玻璃命名框（默认 14 位本地时间戳 + 跨平台文件名正则校验 + 交由系统原生处理重名）；
+  - 彻底精简「发文字」抽屉（移除冗余类型/标题/TTL/假粘贴按钮与卡蒙层甩传动画），并下掉功能重叠的「隔空甩传」入口。
+
+### 修复与安全加固（Fixed & Security）
+- **修复 Android Chrome 垂直滚动死锁**：将 `html`/`body`/`#root` 及外层容器的嵌套 `overflow-x: hidden` 改为 `html` 单层 `overflow-x: clip` + `overscroll-behavior-y: contain`，彻底解除 Chromium 滚动链阻断。
+- **修复 Android Chrome 图片下载失效与二次下载无反应**：预生成带唯一 `_dl` 的原生 `<a href>` 并消除 `onClick` 同步重渲染/子元素卸载冲突；后端 `?download=1` 强制跳过 `304` 并下发 `Cache-Control: no-store`（非阅后即焚保留 `ETag` 兼容 `If-Range`）。
+- **修复 iOS 长按图片微拖误触上传**：移动端屏蔽网页级拖放浮层，桌面端屏蔽页面内自拖拽，失败上传队列按文件去重并封顶 5 条。
+- **后端核心链路全面安全加固（新增 14 项集成测试，共 44 项全绿）**：
+  - 封堵 `?view=1` 非白名单与 `+xml`/`xsl`/`mathml` 等同源 XSS；
+  - 开启 PIN 保护时拒绝免鉴权 `/api/peer/drop`；mDNS 节点仅接受私网 LAN/Tailscale IP 并禁用 HTTP 重定向防 SSRF；
+  - 阅后即焚（`singleUse`）新增原子认领防并发双读（409）、禁止 `HEAD`/末字节 `Range` 误烧、缩略图禁透传与 1 年缓存、落盘托管区确保自毁真删磁盘文件；
+  - 缩略图增设 64MP 像素面积限制与 `image::Limits`、multipart 未知字段流式丢弃防 OOM；上传临时文件改专属短前缀 `.qdrop-*.part` 杜绝误删第三方 `.part`；
+  - WebSocket 增加连接代际 `conn_id` 防重连误踢、75s 空闲心跳断开与 `Lagged` 快照补发；桌面剪贴板截图改为原子 `.part + rename` 落盘、热键防重入与 `OpenClipboard` 3 次短重试；修复 `build-release.ps1 -PortableOnly` 漏走 `tauri build --no-bundle` 的构建缺陷。
+
 ## [1.0.1] - 2026-12-27
 
 ### 精简与移除（Removed）

@@ -1,3 +1,7 @@
+# Development & internal docs (kept locally, not tracked in public repo)
+docs/*.md
+scripts/README.md
+
 # Rust build artifacts
 target/
 **/*.rs.bk

@@ -23,7 +23,7 @@
 QDrop 面向日常跨端传图、文件互传与剪贴板接力场景而设计。电脑端仅需一个轻盈桌面应用（或单文件 CLI），手机与平板无需安装任何 App，打开系统相机扫码即可进入统一的局域网实时房间，完成文件、原图、文本与协同笔记的双向流转。
 
 > [!NOTE]
-> 当前版本为 **v1.0.1**。底层核心协议与服务引擎 `qdrop-core` 坚持 **纯 Rust、零 OpenSSL / `native-tls`** 架构，为后续扩展多端与移动端动态库（如 HarmonyOS `.so`）保留干净边界。
+> 当前版本为 **v1.0.2**。底层核心协议与服务引擎 `qdrop-core` 坚持 **纯 Rust、零 OpenSSL / `native-tls`** 架构，为后续扩展多端与移动端动态库（如 HarmonyOS `.so`）保留干净边界。
 
 ### 平台支持与分支规范
 
@@ -36,7 +36,7 @@ QDrop 面向日常跨端传图、文件互传与剪贴板接力场景而设计�
 
 ## 亮 / 暗双主题视觉展示
 
-QDrop 提供 **「晨光琉璃」浅色** 与 **「深海薄雾」暗色** 双主题，桌面主窗、悬浮舱与手机端 H5 共享同一套青→电光蓝玻璃拟态设计语言（详见 [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)）。
+QDrop 提供 **「晨光琉璃」浅色** 与 **「深海薄雾」暗色** 双主题，桌面主窗、悬浮舱与手机端 H5 共享同一套青→电光蓝玻璃拟态设计语言。
 
 ### 桌面端主窗口
 
@@ -61,9 +61,9 @@ QDrop 提供 **「晨光琉璃」浅色** 与 **「深海薄雾」暗色** 双�
 ## 核心特性
 
 - **零安装扫码 H5 房间**：手机端静态资源通过 `rust-embed` 直接内嵌进 Rust 可执行文件（`crates/qdrop-core/web-dist/`），扫码即开，通过 WebSocket 实时同步文件流、图片画廊、在线设备与双向协同文档。
-- **QDrop 悬浮舱（灵动岛 + 无限循环 3 层卡组）**：独立透明置顶窗口，支持边缘微光胶囊、收发灵动岛提示与展开态投送舱；内置 **恒定高度 3 层无限循环轮盘卡组**，支持滚轮、拖拽与点击后卡循环翻阅，同时集成迷你二维码、拖入上传、发剪贴板与全局快捷键唤出（默认 `Alt+Shift+Q` / `Alt+Shift+V`）。
+- **QDrop 悬浮舱（点击常驻 + 灵动岛 + 无限循环 3 层卡组）**：独立透明置顶窗口，点击边缘微光把手即可展开常驻（不点显眼「收起」按钮不自动收回），同时支持收发灵动岛提示、拖入本地文件自动展舱与 **恒定高度 3 层无限循环轮盘卡组**，集成迷你二维码、发剪贴板与全局快捷键唤出（默认 `Alt+Shift+Q` / `Alt+Shift+V`）。
 - **活体星轨雷达与跨端光波**：基于 `mdns-sd` 自动发现局域网内其他 QDrop 节点与在线 H5 客户端，支持拖拽投送、跨端脉冲光波（Pulse Wave）与彗星轨迹反馈。
-- **手机原生手势看图器与「存全部原图」**：支持双指捏合缩放、双击锚点缩放、放大拖动、左右滑页切图、下滑缩小退出与邻图预加载，并在房间流提供一键 **「存全部原图」** 与旋转/原图保存能力。
+- **手机端高清预览、全黑看图器与原生长按存相册**：房间列表与画廊支持中小型图片原图直出与高清缩略图（超宽文字截图完整清晰展示）；全屏纯黑无边看图器支持双指捏合、双击锚点缩放、放大拖动、左右滑页切图与下滑退出，并原生释放长按存相册（HTTPS 下自动解锁系统分享一键存相册）。
 - **纯 Rust 流式打包 ZIP**：桌面端 **「打包 ZIP」** 与 HTTP `GET /api/bundle.zip` 均采用 `streaming_zip.rs` 实现的异步流式 ZIP32/ZIP64（Store 模式 + Data Descriptor + UTF-8 文件名），复用 256 KB 缓冲边读边算 CRC-32，不产生整包临时文件、不把大文件读入内存。
 - **细粒度安全锁**：
   - 默认生成 **96-bit（12 字节）CSPRNG 动态访问令牌**（`?t=...` / `Authorization: Bearer` / `HttpOnly` Cookie），支持可选固定令牌（`persistToken`）；
@@ -91,14 +91,11 @@ QDrop-Next/
 ├── scripts/                 # PowerShell 5.1 兼容的自动化开发、质检、图标生成、快捷方式与打包脚本
 ├── CHANGELOG.md             # 版本变更日志（Keep a Changelog）
 └── docs/
-    ├── DESIGN_SYSTEM.md     # 亮 / 暗双主题与玻璃拟态设计系统规范
-    ├── ENGINEERING_NOTES.md # 真机踩坑与跨端架构备忘录
-    ├── PROTOCOL.md          # HTTP REST / WebSocket / 鉴权与跨层协议契约
     └── images/              # README 展示截图
 ```
 
 > [!TIP]
-> 延伸文档：[CHANGELOG.md](CHANGELOG.md) · [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) · [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) · [docs/PROTOCOL.md](docs/PROTOCOL.md)
+> 完整版本变更记录请查阅 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -137,7 +134,7 @@ pnpm install
 ```
 
 > [!TIP]
-> 根 `package.json` 也提供了对应的 `pnpm` 快捷入口：`pnpm build`、`pnpm typecheck`、`pnpm dev:desktop`、`pnpm dev:cli`、`pnpm verify:e2e`、`pnpm release`、`pnpm shortcut`、`pnpm clean:web` 等。完整参数说明见 [scripts/README.md](scripts/README.md)。
+> 根 `package.json` 也提供了对应的 `pnpm` 快捷入口：`pnpm build`、`pnpm typecheck`、`pnpm dev:desktop`、`pnpm dev:cli`、`pnpm verify:e2e`、`pnpm release`、`pnpm shortcut`、`pnpm clean:debug`、`pnpm bump`、`pnpm check:privacy` 等。
 
 ### CLI 快速体验
 
