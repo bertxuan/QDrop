@@ -17,6 +17,7 @@ import {
   removeItem,
 } from './api/bridge';
 import { playSoftChime } from './utils/sound';
+import { DESKTOP_PLATFORM } from './utils/platform';
 import {
   setTransfersSnapshot,
   upsertTransferProgress,
@@ -50,23 +51,17 @@ function getDesktopClientId(): string {
   return created;
 }
 
-function resolveEffectiveTheme(
-  pref: AppStateSnapshot['settings']['theme'],
-): 'light' | 'dark' {
-  if (pref === 'light' || pref === 'dark') return pref;
-  if (typeof window !== 'undefined' && window.matchMedia) {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark'
-      : 'light';
-  }
-  return 'light';
-}
-
 export function App() {
   const [isShelf, setIsShelf] = useState<boolean>(
     () => window.location.hash === '#/shelf',
   );
   const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const [systemDark, setSystemDark] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    return false;
+  });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [clientId] = useState<string>(() => getDesktopClientId());
   const [autoCopyClipboard, setAutoCopyClipboard] = useState<boolean>(() => {
@@ -77,6 +72,7 @@ export function App() {
     id: string;
     seq: number;
   } | null>(null);
+  const [bannerVisible, setBannerVisible] = useState(false);
 
   const autoCopyRef = useRef(autoCopyClipboard);
   autoCopyRef.current = autoCopyClipboard;
@@ -90,6 +86,7 @@ export function App() {
   const autoOpenedIdsRef = useRef<Set<string>>(new Set());
   const chimedIdsRef = useRef<Set<string>>(new Set());
   const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const toastsRef = useRef<ToastMessage[]>([]);
   const recentHotkeyUndoIdsRef = useRef<Set<string>>(new Set());
   const suppressClipToastUntilRef = useRef<number>(0);
   const incomingSeqRef = useRef(0);
@@ -100,7 +97,9 @@ export function App() {
       window.clearTimeout(timer);
       toastTimersRef.current.delete(id);
     }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+    const next = toastsRef.current.filter((item) => item.id !== id);
+    toastsRef.current = next;
+    setToasts(next);
   }, []);
 
   const pushToast = useCallback(
@@ -110,27 +109,69 @@ export function App() {
       description?: string,
       options?: ToastOptions,
     ) => {
+      const normalizedDesc = description ?? null;
+      const durationMs = options?.durationMs ?? 2600;
+
+      // 连续相同轻提示（无独立动作按钮）原地合并并刷新倒计时，避免连甩多卡叠满屏幕
+      if (!options?.action) {
+        const existing = toastsRef.current.find(
+          (item) =>
+            !item.action &&
+            item.level === level &&
+            item.title === title &&
+            item.description === normalizedDesc,
+        );
+        if (existing) {
+          const oldTimer = toastTimersRef.current.get(existing.id);
+          if (oldTimer !== undefined) {
+            window.clearTimeout(oldTimer);
+          }
+          const next = toastsRef.current.map((item) =>
+            item.id === existing.id
+              ? { ...item, count: (item.count ?? 1) + 1, durationMs }
+              : item,
+          );
+          toastsRef.current = next;
+          setToasts(next);
+          const tid = window.setTimeout(() => {
+            dismissToast(existing.id);
+          }, durationMs);
+          toastTimersRef.current.set(existing.id, tid);
+          return existing.id;
+        }
+      }
+
       const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const durationMs = options?.durationMs ?? 2800;
-      setToasts((prev) => [
-        ...prev.slice(-2),
+      const prev = toastsRef.current;
+      const dropped = prev.slice(0, Math.max(0, prev.length - 1));
+      for (const old of dropped) {
+        const oldTimer = toastTimersRef.current.get(old.id);
+        if (oldTimer !== undefined) {
+          window.clearTimeout(oldTimer);
+          toastTimersRef.current.delete(old.id);
+        }
+      }
+      const next: ToastMessage[] = [
+        ...prev.slice(-1),
         {
           id,
           level,
           title,
-          description: description ?? null,
+          description: normalizedDesc,
           action: options?.action,
           durationMs,
+          count: 1,
         },
-      ]);
+      ];
+      toastsRef.current = next;
+      setToasts(next);
       const tid = window.setTimeout(() => {
-        toastTimersRef.current.delete(id);
-        setToasts((prev) => prev.filter((item) => item.id !== id));
+        dismissToast(id);
       }, durationMs);
       toastTimersRef.current.set(id, tid);
       return id;
     },
-    [],
+    [dismissToast],
   );
 
   useEffect(() => {
@@ -151,11 +192,16 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.view = isShelf ? 'shelf' : 'main';
     document.documentElement.dataset.env = isTauriEnv() ? 'tauri' : 'browser';
+    document.documentElement.dataset.platform = DESKTOP_PLATFORM;
   }, [isShelf]);
 
   // 主题跟随设置与系统偏好
-  const effectiveTheme = state
-    ? resolveEffectiveTheme(state.settings.theme)
+  const effectiveTheme: 'light' | 'dark' = state
+    ? state.settings.theme === 'light' || state.settings.theme === 'dark'
+      ? state.settings.theme
+      : systemDark
+        ? 'dark'
+        : 'light'
     : 'light';
 
   useEffect(() => {
@@ -165,10 +211,17 @@ export function App() {
   const themePref = state?.settings.theme;
 
   useEffect(() => {
-    if (themePref !== 'system') return;
+    if (
+      themePref !== 'system' ||
+      typeof window === 'undefined' ||
+      !window.matchMedia
+    ) {
+      return;
+    }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => {
-      document.documentElement.dataset.theme = mq.matches ? 'dark' : 'light';
+    setSystemDark(mq.matches);
+    const onChange = (ev: MediaQueryListEvent) => {
+      setSystemDark(ev.matches);
     };
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
@@ -277,6 +330,7 @@ export function App() {
                 : { ...prev.collab, content: '' },
             };
           case 'collabUpdated':
+            if (event.payload.version < prev.collab.version) return prev;
             return { ...prev, collab: event.payload };
           case 'clientsUpdated':
             return { ...prev, clients: event.payload };
@@ -414,6 +468,7 @@ export function App() {
           onAutoCopyChange={setAutoCopyClipboard}
           onToast={pushToast}
           onDismissToast={dismissToast}
+          onBannerVisibleChange={setBannerVisible}
         />
       )}
 
@@ -421,6 +476,7 @@ export function App() {
         <ToastStack
           toasts={toasts}
           onDismiss={dismissToast}
+          offsetTop={bannerVisible ? 88 : 54}
         />
       )}
     </>

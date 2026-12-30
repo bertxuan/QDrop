@@ -38,11 +38,13 @@ import {
   formatRelativeTime,
   formatRemainingTtl,
   getFriendlyDeviceName,
+  getItemDisplayLabel,
   getPackageBadgeMeta,
   isCodeLikeText,
   isUrlText,
   resolveMediaUrl,
 } from '../utils/format';
+import { PASTE_SHORTCUT_LABEL, REVEAL_FILE_LABEL } from '../utils/platform';
 
 const BATCH_SIZE = 40;
 
@@ -132,6 +134,14 @@ function getFileIcon(kind: ItemKind, ext: string | null) {
   return <FileText className="h-4.5 w-4.5" />;
 }
 
+/**
+ * 房间统一时间轴视图。
+ * 性能与交互要点：
+ * - 采用 `BATCH_SIZE = 40` 增量窗口化 + `IntersectionObserver` 哨兵懒加载，防止大列表首屏卡顿；
+ * - `ActiveTransferBanner` 独立订阅 `transferStore`，将实时网速（B/s）映射为 CSS 双层流体波浪周期；
+ * - `RoomItemCard` 使用 `memo` 隔离重渲染，图片卡片按缩略图 → 原图预览 → 失败重试三级降级；
+ * - 底部输入框 `onPaste` 区分富文本（保留纯文本粘贴）与真实文件/原生截图（直接推入房间）。
+ */
 export function RoomTab({
   items,
   serverUrl,
@@ -376,7 +386,7 @@ export function RoomTab({
               style={{ color: 'var(--text-tertiary)' }}
             >
               {items.length === 0
-                ? '拖入文件、按 Ctrl+V 直接粘贴，或让手机扫码投送'
+                ? `拖入文件、按 ${PASTE_SHORTCUT_LABEL} 直接粘贴，或让手机扫码投送`
                 : '切换上方筛选标签查看更多房间内容'}
             </p>
           </div>
@@ -458,11 +468,17 @@ export function RoomTab({
               const hasFiles =
                 clipFiles.length > 0 || clipItems.some((it) => it.kind === 'file');
               const text = e.clipboardData?.getData('text/plain') ?? '';
+              const hasPlainTextType = Array.from(
+                e.clipboardData?.types ?? [],
+              ).includes('text/plain');
 
-              // 含非图片真实文件，或纯图片/空文本（如截图）时直推房间
+              // 含非图片真实文件，或非纯文本且空内容（如纯图片截图/原生文件）时直推房间
               if (
                 hasNonImageFile ||
-                (text.trim().length === 0 && (hasFiles || isTauriEnv()))
+                (text.length === 0 &&
+                  !hasPlainTextType &&
+                  (hasFiles || isTauriEnv())) ||
+                (hasFiles && text.length === 0)
               ) {
                 e.preventDefault();
                 void onPushClipboard();
@@ -482,7 +498,7 @@ export function RoomTab({
                 void handleSend();
               }
             }}
-            placeholder="输入文本或链接回车发送 · 也可直接 Ctrl+V 粘贴"
+            placeholder={`输入文本或链接回车发送 · 也可直接 ${PASTE_SHORTCUT_LABEL} 粘贴`}
             className="w-full resize-none bg-transparent px-2 py-1 text-[13px] leading-relaxed outline-none placeholder:text-[var(--text-tertiary)]"
             style={{ color: 'var(--text-primary)', maxHeight: 92 }}
           />
@@ -551,6 +567,7 @@ export function RoomTab({
   );
 }
 
+/** 实时传输液态波浪进度横幅：独立订阅 `useActiveTransfers`，高频进度刷新不波及房间条目流。 */
 function ActiveTransferBanner() {
   const activeTransfers = useActiveTransfers();
   if (activeTransfers.length === 0) return null;
@@ -830,7 +847,7 @@ const RoomItemCard = memo(function RoomItemCard({
               />
               <IconAction
                 icon={<FolderOpen className="h-3.5 w-3.5" />}
-                title="在资源管理器中定位"
+                title={REVEAL_FILE_LABEL}
                 onClick={() => void onRevealFile(localPath)}
               />
             </>
@@ -894,7 +911,7 @@ const RoomItemCard = memo(function RoomItemCard({
             onClick={() =>
               onPreviewImage(
                 previewUrl ?? activeSrc,
-                item.fileMeta?.fileName ?? item.title,
+                getItemDisplayLabel(item),
               )
             }
             className={
@@ -975,7 +992,7 @@ const RoomItemCard = memo(function RoomItemCard({
                 />
                 <IconAction
                   icon={<FolderOpen className="h-3.5 w-3.5" />}
-                  title="定位文件"
+                  title={REVEAL_FILE_LABEL}
                   onClick={() => void onRevealFile(localPath)}
                 />
               </>
@@ -1178,7 +1195,7 @@ const RoomItemCard = memo(function RoomItemCard({
           className="truncate text-[13px] font-medium"
           style={{ color: 'var(--text-primary)' }}
         >
-          {fm?.fileName ?? item.title}
+          {getItemDisplayLabel(item)}
         </p>
         <p
           className="font-mono-tabular mt-0.5 truncate text-[10.5px]"
@@ -1198,7 +1215,7 @@ const RoomItemCard = memo(function RoomItemCard({
             />
             <IconAction
               icon={<FolderOpen className="h-3.5 w-3.5" />}
-              title="在资源管理器定位"
+              title={REVEAL_FILE_LABEL}
               onClick={() => void onRevealFile(localPath)}
             />
           </>

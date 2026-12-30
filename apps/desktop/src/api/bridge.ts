@@ -6,6 +6,7 @@ import {
   type CollabDocState,
   type CollabSyncResult,
   type CollabUpdateRequest,
+  type ExportCollabResult,
   type ExportZipResult,
   type HistoryRecord,
   type HotkeyTriggeredPayload,
@@ -434,6 +435,21 @@ export async function revealInExplorer(path: string): Promise<void> {
   });
 }
 
+export type { ExportCollabResult };
+
+export async function exportCollabFile(
+  fileName: string,
+  content: string,
+): Promise<ExportCollabResult> {
+  if (isTauriEnv()) {
+    return tauriInvoke<ExportCollabResult>(TAURI_COMMANDS.EXPORT_COLLAB_FILE, {
+      fileName,
+      content,
+    });
+  }
+  throw new Error('PREVIEW_FALLBACK');
+}
+
 export async function exportRoomZip(
   itemIds?: string[],
 ): Promise<ExportZipResult> {
@@ -518,7 +534,7 @@ export async function setShelfMode(
   temporaryPeek = false,
 ): Promise<void> {
   if (isTauriEnv()) {
-    return tauriInvoke<void>('set_shelf_mode', {
+    return tauriInvoke<void>(TAURI_COMMANDS.SET_SHELF_MODE, {
       mode,
       temporaryPeek: !!temporaryPeek,
     });
@@ -534,6 +550,28 @@ export async function setShelfMode(
     }
     mock.emitState();
   }
+}
+
+/** 记录悬浮胶囊贴边垂直拖拽起点（仅桌面原生窗口生效）。 */
+export async function beginShelfYDrag(): Promise<void> {
+  if (isTauriEnv()) {
+    return tauriInvoke<void>(TAURI_COMMANDS.BEGIN_SHELF_Y_DRAG);
+  }
+}
+
+/** 按停靠边锁定 X 轴，仅沿屏幕左/右缘垂直拖动悬浮胶囊（`deltaY` 为逻辑像素兜底增量）。 */
+export async function dragShelfY(deltaY: number): Promise<void> {
+  if (isTauriEnv()) {
+    return tauriInvoke<void>(TAURI_COMMANDS.DRAG_SHELF_Y, { deltaY });
+  }
+}
+
+/** 结束贴边垂直拖拽并持久化悬浮胶囊垂直锚点千分比（0..=1000）。 */
+export async function endShelfYDrag(): Promise<number> {
+  if (isTauriEnv()) {
+    return tauriInvoke<number>(TAURI_COMMANDS.END_SHELF_Y_DRAG);
+  }
+  return mock.state.settings.shelfYPermille ?? 500;
 }
 
 export async function showMainWindow(): Promise<void> {

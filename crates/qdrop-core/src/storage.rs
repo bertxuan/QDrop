@@ -1,4 +1,8 @@
-//! 持久化存储：SQLite WAL 传输历史、`settings.json` 与跨平台默认目录。
+//! 持久化存储：SQLite WAL 传输历史、`settings.json`/`security.json` 原子落盘与跨平台默认目录。
+//!
+//! 关键不变量：
+//! - 仅清理 `.qdrop-*.part` 专属前缀临时文件，绝不误删用户下载目录中第三方软件的 `.part` 文件；
+//! - `security.json` 落盘前强制剥离明文 PIN，避免重启死锁与敏感口令持久化泄漏。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -75,6 +79,8 @@ impl AppStorage {
         let conn = Connection::open(&db_path)
             .map_err(|e| QDropError::Internal(format!("打开 SQLite 历史库失败: {}", e)))?;
 
+        // 开启 WAL + NORMAL + 5s busy_timeout：支持历史查询与写入并发不互相阻塞，兼顾桌面端吞吐与掉电安全，
+        // 避免多线程/多操作瞬时争用触发 SQLITE_BUSY。
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -157,6 +163,10 @@ impl AppStorage {
         if settings.preferred_port == 0 {
             settings.preferred_port = 8080;
         }
+        if settings.shelf_edge != "left" && settings.shelf_edge != "right" {
+            settings.shelf_edge = "right".to_string();
+        }
+        settings.shelf_y_permille = settings.shelf_y_permille.min(1000);
         settings
     }
 
@@ -179,7 +189,7 @@ impl AppStorage {
         }
     }
 
-    /// 原子保存 `security.json`（强制剥离明文 PIN 且关闭落盘 PIN 锁，避免重启死锁；Unix 侧设为 `0600`）。
+    /// 原子保存 `security.json`（强制剥离明文 PIN 且关闭落盘 PIN 锁，避免重启死锁与口令落盘泄漏；Unix 侧设为 `0600`）。
     pub fn save_security(&self, config: &RoomSecurityConfig) -> Result<(), QDropError> {
         let sanitized = RoomSecurityConfig {
             token_enabled: config.token_enabled,
@@ -425,6 +435,7 @@ fn atomic_write_json_inner<T: serde::Serialize + ?Sized>(
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| QDropError::Internal(format!("序列化配置失败: {}", e)))?;
     std::fs::write(&tmp_path, json)?;
+    // Unix 下先收紧临时文件权限再 rename，消除文件在目标路径上短暂全局可读的竞态窗口
     #[cfg(unix)]
     if owner_only {
         use std::os::unix::fs::PermissionsExt;
@@ -433,7 +444,7 @@ fn atomic_write_json_inner<T: serde::Serialize + ?Sized>(
     #[cfg(not(unix))]
     let _ = owner_only;
     if let Err(err) = std::fs::rename(&tmp_path, path) {
-        // Windows 目标存在时偶发需要先删再重命名
+        // Windows 目标文件已存在或被索引器/杀软短暂触碰时 rename 可能失败，回退为先删后移
         let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp_path, path).map_err(|_| QDropError::Io(err))?;
     }
@@ -491,7 +502,8 @@ pub fn cleanup_stale_part_files(dir: &Path) {
 const THUMB_TMP_MAX_AGE_SECS: u64 = 120;
 
 /// 按文件 mtime 从旧到新清理超过 `max_age_secs` 或总大小超过 `max_bytes` 的旧缩略图缓存。
-/// 仅清除超过 `THUMB_TMP_MAX_AGE_SECS` 秒的孤儿 `*.tmp` 临时文件，返回实际删除文件数量。
+/// 仅清除超过 `THUMB_TMP_MAX_AGE_SECS` 秒的孤儿 `*.tmp` 临时文件（防止误删并发生成中的缓存），
+/// 随后先按过期时间、再按容量 LRU 顺序淘汰正式缓存，返回实际删除文件数量。
 pub fn prune_thumbs_dir(thumbs_dir: &Path, max_bytes: u64, max_age_secs: u64) -> usize {
     let Ok(entries) = std::fs::read_dir(thumbs_dir) else {
         return 0;

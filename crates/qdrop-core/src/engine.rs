@@ -60,6 +60,10 @@ pub(crate) type ThumbResult = Result<ThumbPayload, (axum::http::StatusCode, &'st
 
 /// 缩略图单飞共享结果槽：Leader 与所有 Follower 共同等待同一结果，
 /// 解耦单个 HTTP 请求取消与后台解码任务，杜绝 400/422 放大为 500 与双倍解码。
+///
+/// 并发不变量：
+/// - `complete()` 幂等写入首个结果后释放锁再唤醒等待者，避免持锁通知引起虚假竞争；
+/// - `wait_result()` 先 `enable()` 注册通知再读锁检查结果，消除「检查为空 -> 写入唤醒 -> 开始等待」的丢唤醒竞态。
 pub(crate) struct ThumbFlightSlot {
     notify: tokio::sync::Notify,
     result: Mutex<Option<ThumbResult>>,
@@ -116,6 +120,8 @@ pub(crate) struct ThumbFlightGuard {
 
 impl Drop for ThumbFlightGuard {
     fn drop(&mut self) {
+        // 严格锁顺序：先在独立作用域内移出 thumb_inflight 并释放 Map 锁，再调用 slot.complete() 唤醒等待者，
+        // 同时用 Arc::ptr_eq 校验，防止误删同 key 下后续新建的 Flight 槽。
         {
             let mut map = self
                 .engine
@@ -168,6 +174,8 @@ struct PinFailState {
     locked_until: Option<Instant>,
 }
 
+/// 基于客户端 IP 的内存 PIN 暴力破解限流器。
+/// 连续错误达到 `PIN_MAX_FAILS`（5 次）后锁定 `PIN_LOCK_DURATION`（60 秒）；到期后自动重置计数而非永久封禁。
 #[derive(Default)]
 struct PinRateLimiter {
     entries: HashMap<String, PinFailState>,
@@ -230,6 +238,12 @@ pub enum CoreEvent {
     Toast(ToastEvent),
 }
 
+/// 引擎可变内存状态（受 `EngineInner::state` 读写锁保护）。
+///
+/// 关键不变量：
+/// - `stored_paths` 与对外序列化的 `items` 分离，防止真实本地路径通过 HTTP/WS 意外暴露给外部客户端；
+/// - `claimed_single_use` 记录当前正在完整下载中的阅后即焚条目，保证并发双下最多成功一个；
+/// - `client_conn_ids` 记录每个 `client_id` 最新的单调递增 `conn_id`，防止旧连接断线误踢新重连会话。
 struct MutableState {
     server_running: bool,
     bind_ip: String,
@@ -265,6 +279,10 @@ impl MutableState {
     }
 }
 
+/// 引擎共享内部状态。
+///
+/// 锁边界约束：`state` 读写锁仅用于极短内存更新，严禁跨越 `.await`、磁盘 I/O 或网络调用持有；
+/// `auth_epoch_tx` 通过 `watch` 通道将安全策略变更即时推送至所有存活 WebSocket 任务，避免轮询开销。
 struct EngineInner {
     started_at: Instant,
     room_id: String,
@@ -416,7 +434,7 @@ impl QDropEngine {
 
         let engine = Self { inner };
 
-        // 启动时清理目标下载目录残留的 .part 临时上传文件（绝不触碰普通用户文件）
+        // 启动时清理目标下载目录残留的 .qdrop-*.part 临时上传文件（绝不触碰第三方 .part 或普通用户文件）
         let download_dir = engine.resolve_download_dir();
         if download_dir != engine.inner.storage.files_dir() {
             storage::cleanup_stale_part_files(&download_dir);
@@ -547,6 +565,7 @@ impl QDropEngine {
         }
     }
 
+    /// 启动后台 TTL 过期清理循环（通过 `AtomicBool::compare_exchange` 单飞保护，服务重启不重复拉起任务）。
     fn start_ttl_task(&self) {
         if self
             .inner
@@ -1236,7 +1255,7 @@ impl QDropEngine {
         Ok(item)
     }
 
-    /// 删除指定房间条目（仅清理 `data_dir/files` 内部托管文件，绝不误删用户原文件）。
+    /// 删除指定房间条目（仅清理 `data_dir/files` 内部托管文件，绝不误删用户从桌面拖入的零拷贝原文件）。
     pub fn remove_item(&self, id: &str, reason: &str) -> Result<bool, QDropError> {
         let removed_path = {
             let mut st = self.write_state();
@@ -1307,6 +1326,7 @@ impl QDropEngine {
 
     /// 原子认领阅后即焚文件的完整传输资格，杜绝并发双下载同一条目。
     /// 仅当条目仍存在、未过期、`single_use == true` 且未被其他完整传输占用时返回 `true`。
+    /// 校验与 `claimed_single_use.insert()` 在同一写锁临界区内完成，消除检查-写入竞态（TOCTOU）。
     pub(crate) fn claim_single_use_delivery(&self, id: &str) -> bool {
         let now = now_millis();
         let mut st = self.write_state();
@@ -1442,6 +1462,10 @@ impl QDropEngine {
         self.inner.auth_epoch_tx.subscribe()
     }
 
+    /// 更新房间安全配置。
+    ///
+    /// 安全状态机：仅当访问令牌变更/重新开启或 PIN 锁收紧时才递增 `auth_epoch` 并清空外部 `verified_pin_sessions`，
+    /// 通过 `watch` 通道通知所有存活 WebSocket 任务立即复检并踢出失效连接；宿主机 `host_pin_session` 始终豁免。
     pub fn update_security(&self, mut config: RoomSecurityConfig) -> RoomSecurityConfig {
         if config.token_enabled && config.token.trim().is_empty() {
             config.token = generate_token(12);
@@ -1647,6 +1671,7 @@ impl QDropEngine {
         if settings.shelf_edge != "left" && settings.shelf_edge != "right" {
             settings.shelf_edge = "right".to_string();
         }
+        settings.shelf_y_permille = settings.shelf_y_permille.min(1000);
         if !self.inner.ephemeral {
             self.inner.storage.save_settings(&settings)?;
         }
@@ -1692,6 +1717,7 @@ impl QDropEngine {
         list
     }
 
+    /// 注册 WebSocket 客户端并分配全局单调递增的 `conn_id`，供断线清理时做 CAS 校验防重连误踢。
     pub(crate) fn register_client(&self, client: ConnectedClient) -> u64 {
         let conn_id = self.inner.next_ws_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
         let clients = {
@@ -1705,6 +1731,8 @@ impl QDropEngine {
         conn_id
     }
 
+    /// 仅当当前登记的 `conn_id` 与断线连接一致时移除客户端。
+    /// 若同一 `client_id` 已快速完成重连并覆盖了 `conn_id`，旧连接的迟到断线回调会安全忽略。
     pub(crate) fn remove_client_if_matches(&self, client_id: &str, conn_id: u64) {
         let clients = {
             let mut st = self.write_state();
@@ -2023,6 +2051,7 @@ impl QDropEngine {
     fn emit_shelf_changed(&self) {
         let mut st = self.write_state();
         let shelf = st.compute_shelf_state();
+        // 去重相同胶囊状态，避免高频进度广播引发冗余的桌面端 IPC 刷新
         if st.last_emitted_shelf.as_ref() == Some(&shelf) {
             return;
         }
@@ -2030,6 +2059,7 @@ impl QDropEngine {
         let _ = self.inner.core_tx.send(CoreEvent::ShelfChanged(shelf));
     }
 
+    /// 获取读锁并在偶发锁中毒（poison）时恢复内部状态，避免单次异常永久拖垮整个引擎。
     fn read_state(&self) -> std::sync::RwLockReadGuard<'_, MutableState> {
         self.inner
             .state
@@ -2081,6 +2111,7 @@ fn collect_files_from_path(path: &Path, out: &mut Vec<PathBuf>, limit: usize) ->
         return false;
     };
     if sym_meta.file_type().is_symlink() {
+        // 跳过符号链接，防止目录环死循环或越界读取目标目录外的敏感文件
         return false;
     }
     if sym_meta.is_file() {

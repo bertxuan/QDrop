@@ -280,6 +280,10 @@ fn default_shelf_edge() -> String {
     "right".to_string()
 }
 
+fn default_shelf_y_permille() -> u16 {
+    500
+}
+
 /// 应用全局设置（桌面端持久化）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -297,6 +301,9 @@ pub struct AppSettings {
     pub start_minimized_to_tray: bool,
     #[serde(default = "default_shelf_edge")]
     pub shelf_edge: String,
+    /// 悬浮胶囊垂直停靠锚点千分比（0=工作区顶部，500=垂直居中，1000=工作区底部）。
+    #[serde(default = "default_shelf_y_permille")]
+    pub shelf_y_permille: u16,
 }
 
 impl Default for AppSettings {
@@ -314,6 +321,7 @@ impl Default for AppSettings {
             launch_on_startup: false,
             start_minimized_to_tray: false,
             shelf_edge: default_shelf_edge(),
+            shelf_y_permille: default_shelf_y_permille(),
         }
     }
 }

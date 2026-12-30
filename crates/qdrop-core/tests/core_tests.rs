@@ -782,6 +782,26 @@ async fn test_host_pin_session_and_legacy_settings_compat() {
     }"#;
     let parsed: AppSettings = serde_json::from_str(legacy_json).expect("老 settings.json 应兼容");
     assert_eq!(parsed.shelf_edge, "right");
+    assert_eq!(parsed.shelf_y_permille, 500);
+
+    // shelfYPermille 越界值应自动钳位至 0..=1000
+    let mut clamped_req = engine.settings();
+    clamped_req.shelf_y_permille = 1500;
+    let updated_settings = engine.update_settings(clamped_req).unwrap();
+    assert_eq!(updated_settings.shelf_y_permille, 1000);
+
+    // 手动编辑 settings.json 写入非法 shelfEdge 与越界 shelfYPermille 时 load_settings 应归一与钳位
+    let dirty_tmp = tempfile::tempdir().unwrap();
+    let dirty_storage = AppStorage::open(dirty_tmp.path().to_path_buf()).unwrap();
+    let mut dirty_settings = updated_settings.clone();
+    dirty_settings.device_name = "DirtyConfigPC".to_string();
+    dirty_settings.shelf_edge = "top".to_string();
+    dirty_settings.shelf_y_permille = 2500;
+    dirty_storage.save_settings(&dirty_settings).unwrap();
+    let loaded_dirty = dirty_storage.load_settings();
+    assert_eq!(loaded_dirty.device_name, "DirtyConfigPC");
+    assert_eq!(loaded_dirty.shelf_edge, "right");
+    assert_eq!(loaded_dirty.shelf_y_permille, 1000);
 
     // 开启 PIN + 更换 Token
     engine.update_security(RoomSecurityConfig {

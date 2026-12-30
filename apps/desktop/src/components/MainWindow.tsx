@@ -33,6 +33,7 @@ import {
   clearHistory,
   clearRoom,
   copyTextToClipboard,
+  exportCollabFile,
   exportRoomZip,
   getHistory,
   hideWindow,
@@ -64,8 +65,22 @@ import { RoomTab } from './RoomTab';
 import type { ShelfEdge, ToolsSubTab } from './DevToolsTab';
 import { DraggableTabBar } from './DraggableTabBar';
 import type { ToastOptions } from './ToastStack';
-import { playAirPop, playConnectChord, playSoftChime } from '../utils/sound';
-import { formatBytes, getFriendlyDeviceName } from '../utils/format';
+import {
+  playAirPop,
+  playConnectChord,
+  playSoftChime,
+  prewarmSoundEngine,
+} from '../utils/sound';
+import {
+  formatBytes,
+  getFriendlyDeviceName,
+  getItemDisplayLabel,
+} from '../utils/format';
+import {
+  IS_MACOS,
+  OPEN_FOLDER_LABEL,
+  TRAY_NAME_LABEL,
+} from '../utils/platform';
 
 type MainTab = 'room' | 'collab' | 'radar' | 'tools';
 
@@ -100,6 +115,9 @@ interface TabErrorBoundaryState {
   hasError: boolean;
 }
 
+/**
+ * 分片加载错误边界：捕获懒加载 Tab 渲染或分片抖动异常，支持 `resetKey` 自动复位与手动重试。
+ */
 class TabErrorBoundary extends Component<
   TabErrorBoundaryProps,
   TabErrorBoundaryState
@@ -185,10 +203,13 @@ const CLIENT_AURORA_COOLDOWN_MS = 5 * 60 * 1000;
 const CLIPBOARD_UNDO_DURATION_MS = 5500;
 
 function formatClipboardPreview(item: RoomItem): string {
-  const raw = item.fileMeta?.fileName ?? item.textContent ?? item.title ?? '';
-  const compact = raw.replace(/\s+/g, ' ').trim();
-  if (!compact) return '已加入房间，可点击右侧撤回';
-  return compact.length > 42 ? `${compact.slice(0, 42)}…` : compact;
+  const hasContent = Boolean(
+    item.fileMeta?.fileName?.trim() ||
+      item.textContent?.trim() ||
+      item.title?.trim(),
+  );
+  if (!hasContent) return '已加入房间，可点击右侧撤回';
+  return getItemDisplayLabel(item, 42);
 }
 
 interface MainWindowProps {
@@ -206,6 +227,7 @@ interface MainWindowProps {
     options?: ToastOptions,
   ) => string | void;
   onDismissToast: (id: string) => void;
+  onBannerVisibleChange?: (visible: boolean) => void;
 }
 
 const TAB_ITEMS: { key: MainTab; label: string; icon: React.ReactNode }[] = [
@@ -215,6 +237,16 @@ const TAB_ITEMS: { key: MainTab; label: string; icon: React.ReactNode }[] = [
   { key: 'tools', label: '工具箱', icon: <Wrench className="h-3.5 w-3.5" /> },
 ];
 
+/**
+ * 桌面端主窗口容器。
+ * 核心架构与交互边界：
+ * - 四大 Tab（房间 / 协同 / 雷达 / 工具箱）首屏后空闲预加载，切换时采用 `visibility: hidden` + `inert`
+ *   保活层而非卸载，防止雷达星轨旋转重置、保留协同编辑与列表滚动位置及 Canvas GPU 预热；
+ * - 独立 `TabErrorBoundary` 兜底懒加载分片异常，防止局部失败击穿主窗口；
+ * - 全局 `paste` 监听放过普通 `<input>`，在 `<textarea>` 内仅拦截真实文件/纯原生截图直推；
+ * - macOS 下注册 `⌘W`（隐藏至顶部菜单栏）与 `⌘M`（最小化）原生窗口语义；
+ * - 连接极光脉冲内置 5 分钟单设备冷却，避免息屏重连轰炸。
+ */
 export function MainWindow({
   state,
   effectiveTheme,
@@ -225,6 +257,7 @@ export function MainWindow({
   onAutoCopyChange,
   onToast,
   onDismissToast,
+  onBannerVisibleChange,
 }: MainWindowProps) {
   const [activeTab, setActiveTab] = useState<MainTab>('room');
   const [toolsSubTab, setToolsSubTab] = useState<ToolsSubTab>('history');
@@ -241,6 +274,12 @@ export function MainWindow({
   const [bottomCatchActive, setBottomCatchActive] = useState(false);
   const [recentRemoteIds, setRecentRemoteIds] = useState<Set<string>>(() => new Set());
   const [tabRetryNonce, setTabRetryNonce] = useState(0);
+  const [mountedTabs, setMountedTabs] = useState<Record<MainTab, boolean>>({
+    room: true,
+    collab: false,
+    radar: false,
+    tools: false,
+  });
 
   const retryTabLoad = useCallback(() => {
     setTabRetryNonce((n) => n + 1);
@@ -266,6 +305,10 @@ export function MainWindow({
   stateRef.current = state;
   const activeTabRef = useRef<MainTab>(activeTab);
   activeTabRef.current = activeTab;
+  const lightboxRef = useRef(lightbox);
+  lightboxRef.current = lightbox;
+  const qrOpenRef = useRef(qrOpen);
+  qrOpenRef.current = qrOpen;
   const toolsSubTabRef = useRef<ToolsSubTab>(toolsSubTab);
   toolsSubTabRef.current = toolsSubTab;
   const historyQueryRef = useRef<string>('');
@@ -278,6 +321,17 @@ export function MainWindow({
   const bottomCatchTimerRef = useRef<number | null>(null);
   const remoteItemTimersRef = useRef<number[]>([]);
 
+  const bannerVisible = Boolean(auroraBanner);
+  useEffect(() => {
+    onBannerVisibleChange?.(bannerVisible);
+  }, [bannerVisible, onBannerVisibleChange]);
+
+  useEffect(() => {
+    return () => {
+      onBannerVisibleChange?.(false);
+    };
+  }, [onBannerVisibleChange]);
+
   /* 卸载时统一清理动效定时器 */
   useEffect(() => {
     return () => {
@@ -288,6 +342,76 @@ export function MainWindow({
       remoteItemTimersRef.current = [];
     };
   }, []);
+
+  /* 首屏绘制完成后空闲预加载全部 Tab 分片并后台保活挂载，切换页签零骨架闪烁、保留状态 */
+  useEffect(() => {
+    let cancelled = false;
+    const winWithIdle = window as Window & {
+      requestIdleCallback?: (
+        cb: () => void,
+        options?: { timeout: number },
+      ) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    const runPreload = () => {
+      void Promise.allSettled([
+        loadCollabTab(),
+        loadRadarTab(),
+        loadDevToolsTab(),
+      ]).then(() => {
+        if (cancelled) return;
+        setMountedTabs((prev) =>
+          prev.collab && prev.radar && prev.tools
+            ? prev
+            : { room: true, collab: true, radar: true, tools: true },
+        );
+      });
+    };
+
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    if (typeof winWithIdle.requestIdleCallback === 'function') {
+      idleId = winWithIdle.requestIdleCallback(runPreload, { timeout: 650 });
+    } else {
+      timerId = window.setTimeout(runPreload, 260);
+    }
+
+    return () => {
+      cancelled = true;
+      if (idleId !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
+        winWithIdle.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, []);
+
+  /* 首次用户交互时预热 WebAudio 引擎与噪波缓冲，彻底消除首次雷达点击发射光球掉帧 */
+  useEffect(() => {
+    let warmed = false;
+    const warmup = () => {
+      if (warmed) return;
+      warmed = true;
+      window.removeEventListener('pointerdown', warmup);
+      window.removeEventListener('keydown', warmup);
+      if (stateRef.current.settings.soundEnabled) {
+        prewarmSoundEngine();
+      }
+    };
+    window.addEventListener('pointerdown', warmup, { passive: true });
+    window.addEventListener('keydown', warmup, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', warmup);
+      window.removeEventListener('keydown', warmup);
+    };
+  }, []);
+
+  /* 任意方式切换到某 Tab 时确保立即标记已挂载 */
+  useEffect(() => {
+    setMountedTabs((prev) => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
+  }, [activeTab]);
 
   /* #3 NameDrop 同款「连接极光脉冲」：检测新扫码设备接入（同设备 5 分钟冷却防息屏重连轰炸） */
   useEffect(() => {
@@ -523,7 +647,7 @@ export function MainWindow({
     };
 
     const onPaste = (e: ClipboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || lightboxRef.current || qrOpenRef.current) return;
       const target = e.target as HTMLElement | null;
       // 放过所有普通 <input>（设备名、历史搜索、PIN 输入框等），不再误触发投送或强跳房间
       if (target && target.tagName === 'INPUT') {
@@ -541,16 +665,26 @@ export function MainWindow({
         clipItems.some((it) => it.kind === 'file' && !it.type.startsWith('image/'));
       const text = e.clipboardData?.getData('text/plain') ?? '';
 
+      const hasPlainTextType = Array.from(e.clipboardData?.types ?? []).includes(
+        'text/plain',
+      );
       if (isEditable) {
-        // 含真实非图片文件，或纯图片/空文本（Tauri 原生剪贴板文件/截图）时触发直推
-        if (hasNonImageFile || (text.trim().length === 0 && (hasFiles || inTauri))) {
+        // 含真实非图片文件，或非纯文本且空内容（Tauri 原生剪贴板文件/截图）时触发直推
+        if (
+          hasNonImageFile ||
+          (text.length === 0 && !hasPlainTextType && (hasFiles || inTauri)) ||
+          (hasFiles && text.length === 0)
+        ) {
           e.preventDefault();
           pushFromClipboard(hasFiles);
         }
         return;
       }
 
-      if (hasNonImageFile || (text.trim().length === 0 && (hasFiles || inTauri))) {
+      if (
+        hasNonImageFile ||
+        (text.trim().length === 0 && (hasFiles || (!hasPlainTextType && inTauri)))
+      ) {
         e.preventDefault();
         pushFromClipboard(hasFiles);
         return;
@@ -571,6 +705,47 @@ export function MainWindow({
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
   }, [notifyClipboardSent, onToast, inTauri, refreshHistory]);
+
+  /* macOS 原生窗口快捷键：⌘W 隐藏到顶部菜单栏，⌘M 最小化 */
+  useEffect(() => {
+    if (!inTauri || !IS_MACOS) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        !e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.shiftKey ||
+        e.defaultPrevented ||
+        e.isComposing
+      ) {
+        return;
+      }
+      if (e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
+        setLightbox(null);
+        setQrOpen(false);
+        void hideWindow();
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        void minimizeWindow();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inTauri]);
+
+  /* 图片灯箱 Escape 快捷关闭 */
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLightbox(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightbox]);
 
   const handleToggleTheme = async () => {
     const nextTheme = effectiveTheme === 'light' ? 'dark' : 'light';
@@ -716,6 +891,36 @@ export function MainWindow({
     onToast('info', enabled ? '已开启来信自动写入剪贴板' : '已关闭自动写入剪贴板');
   };
 
+  const handleExportCollabFile = useCallback(
+    async (fileName: string, content: string) => {
+      try {
+        const res = await exportCollabFile(fileName, content);
+        if (stateRef.current.settings.soundEnabled) {
+          playSoftChime();
+        }
+        onToast('success', '已导出文件', res.fileName, {
+          durationMs: 6500,
+          action: {
+            label: OPEN_FOLDER_LABEL,
+            busyLabel: '打开中…',
+            icon: <FolderOpen className="h-3 w-3 shrink-0" />,
+            onClick: async () => {
+              try {
+                await revealInExplorer(res.localPath);
+              } catch (err) {
+                onToast('error', `${OPEN_FOLDER_LABEL}失败`, String(err));
+              }
+            },
+          },
+        });
+      } catch (err) {
+        onToast('error', '导出文件失败', String(err));
+        throw err;
+      }
+    },
+    [onToast],
+  );
+
   const handleExportZip = async () => {
     if (exportingZip) return;
     setExportingZip(true);
@@ -731,14 +936,14 @@ export function MainWindow({
         {
           durationMs: 6500,
           action: {
-            label: '打开文件夹',
+            label: OPEN_FOLDER_LABEL,
             busyLabel: '打开中…',
             icon: <FolderOpen className="h-3 w-3 shrink-0" />,
             onClick: async () => {
               try {
                 await revealInExplorer(res.localPath);
               } catch (err) {
-                onToast('error', '打开文件夹失败', String(err));
+                onToast('error', `${OPEN_FOLDER_LABEL}失败`, String(err));
               }
             },
           },
@@ -760,7 +965,9 @@ export function MainWindow({
       <div
         className={`qdrop-shell-bg relative flex flex-col overflow-hidden ${
           inTauri
-            ? 'h-full w-full rounded-[8px]'
+            ? IS_MACOS
+              ? 'h-full w-full rounded-none'
+              : 'h-full w-full rounded-[8px]'
             : 'h-[800px] max-h-[calc(100vh-32px)] w-[680px] max-w-[calc(100vw-32px)] rounded-[28px]'
         }`}
         style={
@@ -827,7 +1034,7 @@ export function MainWindow({
             if (inTauri) {
               void hideWindow();
             } else {
-              onToast('info', '预览模式：在桌面端将收起至系统托盘');
+              onToast('info', `预览模式：在桌面端将收起至${TRAY_NAME_LABEL}`);
             }
           }}
         />
@@ -860,13 +1067,24 @@ export function MainWindow({
             onChange={(tab) => {
               setActiveTab(tab);
               setQrOpen(false);
+              if (tab === 'tools' && toolsSubTabRef.current === 'history') {
+                void refreshHistory(historyQueryRef.current);
+              }
             }}
           />
         </nav>
 
-        {/* 主内容视图 */}
-        <main className="flex min-h-0 flex-1 flex-col">
-          {activeTab === 'room' && (
+        {/* 主内容视图（4 大 Tab 空闲预加载 + visibility 保活层：切页零重置、雷达星轨实时连续旋转不归位、保留滚动与 GPU 预热） */}
+        <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            className={
+              activeTab === 'room'
+                ? 'absolute inset-0 z-10 flex flex-col'
+                : 'invisible pointer-events-none absolute inset-0 z-0 flex flex-col opacity-0'
+            }
+            aria-hidden={activeTab !== 'room'}
+            inert={activeTab !== 'room'}
+          >
             <RoomTab
               items={state.items}
               serverUrl={state.serverUrl}
@@ -931,111 +1149,152 @@ export function MainWindow({
               onExportZip={handleExportZip}
               onPreviewImage={handlePreviewImage}
             />
-          )}
+          </div>
 
-          {activeTab === 'collab' && (
-            <TabErrorBoundary resetKey={activeTab} onRetry={retryTabLoad}>
-              <Suspense fallback={<TabSkeleton />}>
-                <ActiveCollabTab
-                  collab={state.collab}
-                  deviceName={state.settings.deviceName}
-                  clientId={clientId}
-                  onSaveCollab={async (content, baseVersion) => {
-                    const res = await updateCollabDoc(stateRef.current, {
-                      content,
-                      baseVersion,
-                      clientId,
-                      deviceName: stateRef.current.settings.deviceName,
-                    });
-                    if (res.ok) {
-                      onStateChange({ ...stateRef.current, collab: res.doc });
-                    } else if (res.conflict) {
-                      onStateChange({ ...stateRef.current, collab: res.doc });
-                    }
-                    return res;
-                  }}
-                  onCopyText={handleCopyText}
-                />
-              </Suspense>
-            </TabErrorBoundary>
-          )}
-
-          {activeTab === 'radar' && (
-            <TabErrorBoundary resetKey={activeTab} onRetry={retryTabLoad}>
-              <Suspense fallback={<TabSkeleton />}>
-                <ActiveRadarTab
-                  peers={state.peers}
-                  clients={state.clients}
-                  hostName={state.settings.deviceName}
-                  soundEnabled={state.settings.soundEnabled}
-                  items={state.items}
-                  onToast={onToast}
-                  onRefreshPeers={async () => {
-                    const peers = await listPeers();
-                    onStateChange({ ...stateRef.current, peers });
-                  }}
-                  onSendPulseWave={async (clientId, itemId) => {
-                    try {
-                      await sendPulseWave(clientId, itemId ?? null);
-                    } catch (err) {
-                      onToast('error', '发送光波失败', String(err));
-                    }
-                  }}
-                  onSendToPeer={async (peerId, itemIds) => {
-                    try {
-                      const events = await sendToPeer(peerId, itemIds);
-                      const failed = events.filter((ev) => ev.status === 'failed');
-                      if (failed.length > 0) {
-                        const reason = failed
-                          .map((ev) => ev.error || ev.fileName)
-                          .join('；');
-                        onToast(
-                          'error',
-                          `直传失败（${failed.length}/${events.length} 项）`,
-                          reason,
-                        );
-                      } else if (events.length > 0) {
-                        onToast('success', `已直传 ${events.length} 项到对方设备`);
+          {(mountedTabs.collab || activeTab === 'collab') && (
+            <div
+              className={
+                activeTab === 'collab'
+                  ? 'absolute inset-0 z-10 flex flex-col'
+                  : 'invisible pointer-events-none absolute inset-0 z-0 flex flex-col opacity-0'
+              }
+              aria-hidden={activeTab !== 'collab'}
+              inert={activeTab !== 'collab'}
+            >
+              <TabErrorBoundary resetKey={`collab_${tabRetryNonce}`} onRetry={retryTabLoad}>
+                <Suspense fallback={<TabSkeleton />}>
+                  <ActiveCollabTab
+                    isActive={activeTab === 'collab'}
+                    collab={state.collab}
+                    deviceName={state.settings.deviceName}
+                    clientId={clientId}
+                    onSaveCollab={async (content, baseVersion) => {
+                      const res = await updateCollabDoc(stateRef.current, {
+                        content,
+                        baseVersion,
+                        clientId,
+                        deviceName: stateRef.current.settings.deviceName,
+                      });
+                      if (
+                        (res.ok || res.conflict) &&
+                        res.doc.version >= stateRef.current.collab.version
+                      ) {
+                        onStateChange({ ...stateRef.current, collab: res.doc });
                       }
-                      void refreshHistory();
-                    } catch (err) {
-                      onToast('error', '直传失败', String(err));
-                    }
-                  }}
-                />
-              </Suspense>
-            </TabErrorBoundary>
+                      return res;
+                    }}
+                    onCopyText={handleCopyText}
+                    onExportFile={inTauri ? handleExportCollabFile : undefined}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
+            </div>
           )}
 
-          {activeTab === 'tools' && (
-            <TabErrorBoundary resetKey={activeTab} onRetry={retryTabLoad}>
-              <Suspense fallback={<TabSkeleton />}>
-                <ActiveDevToolsTab
-                  subTab={toolsSubTab}
-                  onSubTabChange={(sub) => {
-                    setToolsSubTab(sub);
-                    if (sub === 'history') void refreshHistory(historyQueryRef.current);
-                  }}
-                  history={history}
-                  settings={state.settings}
-                  shelfEdge={shelfEdge}
-                  autoCopyClipboard={autoCopyClipboard}
-                  onPickFolder={pickFolder}
-                  initialHistoryQuery={historyQueryRef.current}
-                  onQueryHistory={refreshHistory}
-                  onClearHistory={async () => {
-                    await clearHistory();
-                    setHistory([]);
-                    onToast('info', '历史记录已清空');
-                  }}
-                  onOpenFile={handleOpenFile}
-                  onRevealFile={handleRevealFile}
-                  onUpdateSettings={handleUpdateSettings}
-                  onChangeShelfEdge={(edge) => void handleShelfEdgeChange(edge)}
-                  onChangeAutoCopyClipboard={handleAutoCopyChange}
-                />
-              </Suspense>
-            </TabErrorBoundary>
+          {(mountedTabs.radar || activeTab === 'radar') && (
+            <div
+              className={
+                activeTab === 'radar'
+                  ? 'absolute inset-0 z-10 flex flex-col'
+                  : 'invisible pointer-events-none absolute inset-0 z-0 flex flex-col opacity-0'
+              }
+              aria-hidden={activeTab !== 'radar'}
+              inert={activeTab !== 'radar'}
+            >
+              <TabErrorBoundary resetKey={`radar_${tabRetryNonce}`} onRetry={retryTabLoad}>
+                <Suspense fallback={<TabSkeleton />}>
+                  <ActiveRadarTab
+                    isActive={activeTab === 'radar'}
+                    effectiveTheme={effectiveTheme}
+                    peers={state.peers}
+                    clients={state.clients}
+                    hostName={state.settings.deviceName}
+                    soundEnabled={state.settings.soundEnabled}
+                    items={state.items}
+                    onToast={onToast}
+                    onRefreshPeers={async () => {
+                      const peers = await listPeers();
+                      onStateChange({ ...stateRef.current, peers });
+                    }}
+                    onSendPulseWave={async (clientId, itemId) => {
+                      try {
+                        await sendPulseWave(clientId, itemId ?? null);
+                        return true;
+                      } catch (err) {
+                        onToast('error', '发送光波失败', String(err));
+                        return false;
+                      }
+                    }}
+                    onSendToPeer={async (peerId, itemIds) => {
+                      try {
+                        const events = await sendToPeer(peerId, itemIds);
+                        const failed = events.filter((ev) => ev.status === 'failed');
+                        void refreshHistory();
+                        if (failed.length > 0) {
+                          const reason = failed
+                            .map((ev) => ev.error || ev.fileName)
+                            .join('；');
+                          onToast(
+                            'error',
+                            `直传失败（${failed.length}/${events.length} 项）`,
+                            reason,
+                          );
+                          return false;
+                        }
+                        if (events.length > 0) {
+                          onToast('success', `已直传 ${events.length} 项到对方设备`);
+                        }
+                        return true;
+                      } catch (err) {
+                        onToast('error', '直传失败', String(err));
+                        return false;
+                      }
+                    }}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
+            </div>
+          )}
+
+          {(mountedTabs.tools || activeTab === 'tools') && (
+            <div
+              className={
+                activeTab === 'tools'
+                  ? 'absolute inset-0 z-10 flex flex-col'
+                  : 'invisible pointer-events-none absolute inset-0 z-0 flex flex-col opacity-0'
+              }
+              aria-hidden={activeTab !== 'tools'}
+              inert={activeTab !== 'tools'}
+            >
+              <TabErrorBoundary resetKey={`tools_${tabRetryNonce}`} onRetry={retryTabLoad}>
+                <Suspense fallback={<TabSkeleton />}>
+                  <ActiveDevToolsTab
+                    subTab={toolsSubTab}
+                    onSubTabChange={(sub) => {
+                      setToolsSubTab(sub);
+                      if (sub === 'history') void refreshHistory(historyQueryRef.current);
+                    }}
+                    history={history}
+                    settings={state.settings}
+                    shelfEdge={shelfEdge}
+                    autoCopyClipboard={autoCopyClipboard}
+                    onPickFolder={pickFolder}
+                    initialHistoryQuery={historyQueryRef.current}
+                    onQueryHistory={refreshHistory}
+                    onClearHistory={async () => {
+                      await clearHistory();
+                      setHistory([]);
+                      onToast('info', '历史记录已清空');
+                    }}
+                    onOpenFile={handleOpenFile}
+                    onRevealFile={handleRevealFile}
+                    onUpdateSettings={handleUpdateSettings}
+                    onChangeShelfEdge={(edge) => void handleShelfEdgeChange(edge)}
+                    onChangeAutoCopyClipboard={handleAutoCopyChange}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
+            </div>
           )}
         </main>
 
@@ -1043,7 +1302,11 @@ export function MainWindow({
         {dragging && (
           <div
             className={`animate-drop-glow pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center backdrop-blur-md ${
-              inTauri ? 'rounded-[8px]' : 'rounded-[24px]'
+              inTauri
+                ? IS_MACOS
+                  ? 'rounded-none'
+                  : 'rounded-[8px]'
+                : 'rounded-[24px]'
             }`}
             style={{ background: 'var(--brand-gradient-soft)' }}
           >

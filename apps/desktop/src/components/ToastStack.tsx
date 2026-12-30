@@ -21,11 +21,13 @@ export interface ToastMessage {
   description: string | null;
   action?: ToastAction;
   durationMs?: number;
+  count?: number;
 }
 
 interface ToastStackProps {
   toasts: ToastMessage[];
   onDismiss: (id: string) => void;
+  offsetTop?: number;
 }
 
 function ToastIcon({ level }: { level: ToastLevel }) {
@@ -41,7 +43,7 @@ function ToastIcon({ level }: { level: ToastLevel }) {
   }
 }
 
-export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
+export function ToastStack({ toasts, onDismiss, offsetTop = 54 }: ToastStackProps) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
 
   if (toasts.length === 0) return null;
@@ -64,26 +66,48 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
 
   return (
     <div
-      className="pointer-events-none fixed inset-x-3 bottom-[102px] z-50 flex flex-col items-center gap-2"
+      className="pointer-events-none fixed inset-x-3 z-50 flex flex-col items-center gap-1.5 transition-[top] duration-200"
+      style={{ top: offsetTop }}
       aria-live="polite"
     >
       {toasts.map((toast) => {
         const busy = Boolean(busyIds[toast.id]);
+        const isCompact = !toast.description && !toast.action;
         return (
           <div
             key={toast.id}
-            className="animate-card-enter pointer-events-auto flex w-full max-w-[400px] items-center gap-2.5 rounded-2xl px-3.5 py-2.5 backdrop-blur-xl"
+            className={`animate-panel-in pointer-events-auto flex items-center gap-2 backdrop-blur-xl ${
+              isCompact
+                ? 'max-w-[340px] rounded-full px-3.5 py-2'
+                : 'w-full max-w-[376px] rounded-2xl px-3.5 py-2.5'
+            }`}
             style={{
               background: 'var(--bg-surface-solid)',
               border: '1px solid var(--border-default)',
-              boxShadow: 'var(--shadow-lg), var(--inner-glow)',
+              boxShadow: 'var(--shadow-md), var(--inner-glow)',
             }}
           >
             <ToastIcon level={toast.level} />
             <div className="min-w-0 flex-1">
-              <p className="truncate text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {toast.title}
-              </p>
+              <div className="flex items-center gap-1.5">
+                <p
+                  className={`truncate font-medium ${isCompact ? 'text-[12.5px]' : 'text-[13px]'}`}
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {toast.title}
+                </p>
+                {toast.count && toast.count > 1 && (
+                  <span
+                    className="font-mono-tabular shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
+                    style={{
+                      background: 'var(--brand-gradient-soft)',
+                      color: 'var(--text-brand)',
+                    }}
+                  >
+                    ×{toast.count}
+                  </span>
+                )}
+              </div>
               {toast.description && (
                 <p className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--text-secondary)' }}>
                   {toast.description}
@@ -113,7 +137,7 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}
-              className="shrink-0 rounded-lg p-1 transition hover:bg-[var(--bg-inset)]"
+              className="shrink-0 rounded-full p-0.5 transition hover:bg-[var(--bg-inset)]"
               style={{ color: 'var(--text-tertiary)' }}
               aria-label="关闭提示"
             >

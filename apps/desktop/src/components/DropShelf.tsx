@@ -36,7 +36,10 @@ import type {
 } from '@qdrop/shared-types';
 import {
   addLocalFiles,
+  beginShelfYDrag,
   copyTextToClipboard,
+  dragShelfY,
+  endShelfYDrag,
   isTauriEnv,
   listenHotkeyTriggered,
   listenWsEvent,
@@ -54,9 +57,15 @@ import {
   formatBytes,
   formatRelativeTime,
   formatSpeed,
+  getItemDisplayLabel,
   resolveMediaUrl,
 } from '../utils/format';
 import { playTabTick } from '../utils/sound';
+import {
+  COPY_SHORTCUT_LABEL,
+  OPEN_FOLDER_LABEL,
+  REVEAL_FILE_LABEL,
+} from '../utils/platform';
 import {
   useHasActiveTransfer,
   usePrimaryActiveTransfer,
@@ -107,367 +116,6 @@ const RECENT_DEDUP_TTL_MS = 6000;
 const RING_RADIUS = 20.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
-const ISLAND_STYLES = `
-.qdrop-shelf-shell {
-  background:
-    radial-gradient(240px 180px at 12% 0%, rgba(0, 204, 194, 0.13) 0%, transparent 72%),
-    radial-gradient(240px 200px at 96% 100%, rgba(13, 110, 255, 0.11) 0%, transparent 74%),
-    linear-gradient(165deg, rgba(250, 253, 255, 0.96) 0%, rgba(235, 245, 253, 0.95) 100%);
-  border: 1px solid rgba(15, 76, 129, 0.16);
-  box-shadow:
-    0 18px 42px rgba(15, 76, 129, 0.18),
-    0 4px 12px rgba(11, 27, 46, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 1);
-}
-
-[data-theme="dark"] .qdrop-shelf-shell {
-  background: var(--bg-surface-hover);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-md), var(--inner-glow);
-}
-
-.qdrop-island-surface {
-  background: rgba(255, 255, 255, 0.97);
-  backdrop-filter: blur(22px) saturate(185%);
-  -webkit-backdrop-filter: blur(22px) saturate(185%);
-  border: 1px solid rgba(0, 184, 176, 0.42);
-  box-shadow:
-    0 14px 32px rgba(15, 76, 129, 0.18),
-    0 2px 10px rgba(11, 27, 46, 0.08),
-    0 0 0 1px rgba(13, 110, 255, 0.10),
-    0 0 18px rgba(0, 200, 190, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 1);
-}
-
-[data-theme="dark"] .qdrop-island-surface {
-  background: rgba(16, 30, 51, 0.95);
-  border: 1px solid rgba(0, 229, 212, 0.32);
-  box-shadow:
-    0 14px 34px rgba(2, 8, 20, 0.56),
-    0 0 18px rgba(0, 229, 212, 0.16),
-    0 0 0 1px rgba(56, 189, 248, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.10);
-}
-
-.qdrop-island-surface-done {
-  border-color: rgba(4, 120, 87, 0.38);
-  box-shadow:
-    0 14px 32px rgba(16, 185, 129, 0.18),
-    0 2px 10px rgba(11, 27, 46, 0.08),
-    0 0 16px rgba(0, 200, 190, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 1);
-}
-
-[data-theme="dark"] .qdrop-island-surface-done {
-  border-color: rgba(52, 211, 153, 0.42);
-  box-shadow:
-    0 14px 34px rgba(2, 8, 20, 0.58),
-    0 0 20px rgba(16, 185, 129, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-
-.qdrop-island-surface-error {
-  border-color: rgba(190, 18, 60, 0.38);
-}
-
-[data-theme="dark"] .qdrop-island-surface-error {
-  border-color: rgba(244, 63, 94, 0.42);
-}
-
-@keyframes qdrop-island-pop {
-  0% {
-    opacity: 0;
-    transform: translateX(10px) scale(0.92);
-  }
-  65% {
-    opacity: 1;
-    transform: translateX(-2px) scale(1.015);
-  }
-  100% {
-    opacity: 1;
-    transform: translateX(0) scale(1);
-  }
-}
-
-.qdrop-island-pop-right {
-  animation: qdrop-island-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes qdrop-island-pop-left {
-  0% {
-    opacity: 0;
-    transform: translateX(-10px) scale(0.92);
-  }
-  65% {
-    opacity: 1;
-    transform: translateX(2px) scale(1.015);
-  }
-  100% {
-    opacity: 1;
-    transform: translateX(0) scale(1);
-  }
-}
-
-.qdrop-island-pop-left {
-  animation: qdrop-island-pop-left 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes qdrop-island-ring-glow {
-  0%, 100% {
-    opacity: 0.72;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-.qdrop-island-glow-ring {
-  animation: qdrop-island-ring-glow 1.8s ease-in-out infinite;
-}
-
-@keyframes qdrop-plane-fly {
-  0% {
-    opacity: 0;
-    transform: translate(-12px, 8px) rotate(-18deg) scale(0.72);
-  }
-  18% {
-    opacity: 1;
-    transform: translate(-3px, 1px) rotate(-10deg) scale(0.98);
-  }
-  56% {
-    opacity: 1;
-    transform: translate(3px, -3px) rotate(-6deg) scale(1.04);
-  }
-  100% {
-    opacity: 0;
-    transform: translate(15px, -11px) rotate(6deg) scale(0.84);
-  }
-}
-
-.qdrop-plane-fly {
-  animation: qdrop-plane-fly 1.15s cubic-bezier(0.22, 0.9, 0.32, 1) forwards;
-}
-
-@keyframes qdrop-plane-cruise {
-  0%, 100% {
-    transform: translate(-1px, 1px) rotate(-8deg);
-    opacity: 0.92;
-  }
-  50% {
-    transform: translate(2.5px, -2.5px) rotate(-2deg);
-    opacity: 1;
-  }
-}
-
-.qdrop-plane-cruise {
-  animation: qdrop-plane-cruise 1.35s ease-in-out infinite;
-}
-
-@keyframes qdrop-plane-trail {
-  0% {
-    stroke-dashoffset: 38;
-    opacity: 0;
-  }
-  25% {
-    opacity: 0.85;
-  }
-  75% {
-    stroke-dashoffset: 0;
-    opacity: 0.45;
-  }
-  100% {
-    stroke-dashoffset: -12;
-    opacity: 0;
-  }
-}
-
-.qdrop-plane-trail {
-  stroke-dasharray: 28 38;
-  animation: qdrop-plane-trail 1.15s cubic-bezier(0.22, 0.9, 0.32, 1) forwards;
-}
-
-@keyframes qdrop-check-reveal {
-  0% {
-    opacity: 0;
-    transform: scale(0.5);
-  }
-  70% {
-    opacity: 1;
-    transform: scale(1.12);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-.qdrop-check-reveal {
-  animation: qdrop-check-reveal 340ms cubic-bezier(0.22, 1, 0.36, 1) 860ms both;
-}
-
-.qdrop-island-chip {
-  background: linear-gradient(135deg, rgba(0, 196, 186, 0.17) 0%, rgba(13, 110, 255, 0.14) 100%);
-  color: #0352c9;
-  border: 1px solid rgba(13, 110, 255, 0.14);
-}
-
-[data-theme="dark"] .qdrop-island-chip {
-  background: linear-gradient(135deg, rgba(0, 229, 212, 0.20) 0%, rgba(13, 110, 255, 0.22) 100%);
-  color: var(--text-brand);
-  border: 1px solid rgba(56, 189, 248, 0.20);
-}
-
-.qdrop-island-chip-done {
-  background: rgba(16, 185, 129, 0.15);
-  color: #047857;
-  border: 1px solid rgba(4, 120, 87, 0.16);
-}
-
-[data-theme="dark"] .qdrop-island-chip-done {
-  background: var(--status-success-bg);
-  color: var(--status-success);
-  border: 1px solid rgba(74, 222, 128, 0.20);
-}
-
-.qdrop-island-chip-error {
-  background: rgba(244, 63, 94, 0.13);
-  color: #be123c;
-  border: 1px solid rgba(190, 18, 60, 0.16);
-}
-
-[data-theme="dark"] .qdrop-island-chip-error {
-  background: rgba(251, 113, 133, 0.18);
-  color: #fb7185;
-  border: 1px solid rgba(251, 113, 133, 0.22);
-}
-
-.qdrop-shelf-handle {
-  transition:
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    filter 180ms ease;
-}
-
-.qdrop-shelf-handle:hover {
-  filter: brightness(1.09);
-}
-
-.qdrop-shelf-handle-right:hover {
-  transform: translateX(-2px) scale(1.04);
-}
-
-.qdrop-shelf-handle-left:hover {
-  transform: translateX(2px) scale(1.04);
-}
-
-.qdrop-shelf-handle:active {
-  transform: scale(0.95);
-}
-
-.qdrop-collapse-btn {
-  background: linear-gradient(
-    135deg,
-    rgba(0, 200, 190, 0.22) 0%,
-    rgba(13, 110, 255, 0.17) 100%
-  );
-  color: #0245a8;
-  border: 1px solid rgba(0, 168, 162, 0.65);
-  box-shadow:
-    0 2px 10px rgba(13, 110, 255, 0.16),
-    0 0 0 1px rgba(0, 200, 190, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  transition:
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    background 180ms ease,
-    border-color 180ms ease,
-    box-shadow 180ms ease,
-    color 180ms ease;
-}
-
-.qdrop-collapse-btn:hover {
-  background: linear-gradient(
-    135deg,
-    rgba(0, 200, 190, 0.34) 0%,
-    rgba(13, 110, 255, 0.26) 100%
-  );
-  color: #013585;
-  border-color: rgba(13, 110, 255, 0.62);
-  box-shadow:
-    0 4px 14px rgba(13, 110, 255, 0.24),
-    0 0 12px rgba(0, 200, 190, 0.24),
-    inset 0 1px 0 rgba(255, 255, 255, 0.95);
-}
-
-[data-theme="dark"] .qdrop-collapse-btn {
-  background: linear-gradient(
-    135deg,
-    rgba(0, 229, 212, 0.24) 0%,
-    rgba(37, 128, 255, 0.24) 100%
-  );
-  color: #e6fbff;
-  border: 1px solid rgba(66, 242, 228, 0.62);
-  box-shadow:
-    0 2px 12px rgba(0, 229, 212, 0.22),
-    0 0 10px rgba(13, 110, 255, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.18);
-}
-
-[data-theme="dark"] .qdrop-collapse-btn:hover {
-  background: linear-gradient(
-    135deg,
-    rgba(0, 229, 212, 0.36) 0%,
-    rgba(37, 128, 255, 0.35) 100%
-  );
-  color: #ffffff;
-  border-color: rgba(110, 250, 238, 0.88);
-  box-shadow:
-    0 4px 16px rgba(0, 229, 212, 0.34),
-    0 0 16px rgba(13, 110, 255, 0.26),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
-}
-
-.qdrop-collapse-btn-right:hover {
-  transform: translateX(2px);
-}
-
-.qdrop-collapse-btn-left:hover {
-  transform: translateX(-2px);
-}
-
-.qdrop-collapse-btn:active {
-  transform: scale(0.95);
-}
-
-.qdrop-collapse-icon {
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.qdrop-collapse-btn-right:hover .qdrop-collapse-icon {
-  transform: translateX(1px);
-}
-
-.qdrop-collapse-btn-left:hover .qdrop-collapse-icon {
-  transform: translateX(-1px);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .qdrop-island-pop-right,
-  .qdrop-island-pop-left,
-  .qdrop-island-glow-ring,
-  .qdrop-plane-fly,
-  .qdrop-plane-cruise,
-  .qdrop-plane-trail,
-  .qdrop-check-reveal {
-    animation: none !important;
-  }
-
-  .qdrop-shelf-handle,
-  .qdrop-collapse-btn,
-  .qdrop-collapse-icon {
-    transition: none !important;
-  }
-}
-`;
-
 function miniIconFor(item: RoomItem) {
   if (item.kind === 'image') return <ImageIcon className="h-3.5 w-3.5" />;
   if (item.kind === 'package') return <Package className="h-3.5 w-3.5" />;
@@ -483,12 +131,7 @@ function islandIconFor(kind: ItemKind | 'clipboard') {
 }
 
 function resolveItemSubtitle(item: RoomItem): string {
-  if (item.fileMeta?.fileName) return item.fileMeta.fileName;
-  if (item.textContent) {
-    const clean = item.textContent.replace(/\s+/g, ' ').trim();
-    if (clean) return clean;
-  }
-  return item.title || '新内容';
+  return getItemDisplayLabel(item);
 }
 
 function resolveIslandThumb(state: AppStateSnapshot, item: RoomItem): string | null {
@@ -559,7 +202,9 @@ function buildIslandFromTransfer(
     transferId: ev.transferId,
     phase: isActive ? 'transferring' : isDone ? 'done' : 'error',
     actionLabel,
-    subtitle: ev.fileName || matched?.fileMeta?.fileName || matched?.title || '传输任务',
+    subtitle:
+      ev.fileName ||
+      (matched ? getItemDisplayLabel(matched) : '传输任务'),
     kind: matched?.kind ?? 'file',
     progress: isDone ? 100 : Math.min(100, Math.max(0, ev.progressPercent)),
     thumbUrl: matched ? resolveIslandThumb(state, matched) : null,
@@ -656,10 +301,27 @@ function PaperPlaneGlyph({
   );
 }
 
+/**
+ * 边缘磁吸悬浮舱（三态：`collapsed` 贴边胶囊 / `island` 无焦点灵动岛 / `expanded` 完整投递卡片）。
+ * 关键工程不变量：
+ * - 空闲时预挂载展开面板 DOM 并预解码 Logo 与顶部缩略图；从收起态展开时先完成宿主窗口扩尺并等待
+ *   WebView 视口到位后再触发纯 GPU 过渡，消除首击卡顿与闪终态；
+ * - 收到隐藏态下的新消息时以 `temporary_peek` 临时探出灵动岛，悬停暂停倒计时、离开恢复收起；
+ * - 底部「无限循环轮盘卡组」使用触控板滚轮累计阈值（44px / 120ms 窗口复位 + 280ms 冷却）避免惯性连翻，
+ *   并通过 `deckPointerDraggedRef` 隔离纵向拖拽翻卡与普通点击打开；
+ * - `ShelfActiveTransferBar` 独立订阅 `transferStore`，高频进度不重绘整颗悬浮舱。
+ */
 export function DropShelf({ state, onToast }: DropShelfProps) {
   const [mode, setMode] = useState<ShelfMode>(() =>
     state.shelf.expanded ? 'expanded' : 'collapsed',
   );
+  const [expandedPreloaded, setExpandedPreloaded] = useState<boolean>(
+    () => state.shelf.expanded,
+  );
+  const [expandedVisualOpen, setExpandedVisualOpen] = useState<boolean>(
+    () => state.shelf.expanded,
+  );
+  const [hideCollapsedDuringExpand, setHideCollapsedDuringExpand] = useState(false);
   const [islandPayload, setIslandPayload] = useState<IslandPayload | null>(null);
   const [planeKey, setPlaneKey] = useState(0);
   const [thumbFailed, setThumbFailed] = useState(false);
@@ -672,6 +334,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [deckIndex, setDeckIndex] = useState(0);
   const [hoveredBackDepth, setHoveredBackDepth] = useState<number | null>(null);
+  const [edgeDragging, setEdgeDragging] = useState(false);
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false,
   );
@@ -696,6 +359,8 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   const deckRef = useRef<HTMLDivElement | null>(null);
   const deckWheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
   const lastWheelFlipAtRef = useRef(0);
+  const wheelDeltaAccRef = useRef(0);
+  const lastWheelEventTsRef = useRef(0);
   const deckPointerStartYRef = useRef<number | null>(null);
   const deckPointerIdRef = useRef<number | null>(null);
   const deckPointerDraggedRef = useRef(false);
@@ -711,6 +376,9 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   const recentHotkeyItemIdsRef = useRef<Map<string, number>>(new Map());
   const recentIslandItemIdsRef = useRef<Map<string, number>>(new Map());
   const seenItemIdsRef = useRef<Set<string>>(
+    new Set(state.items.map((item) => item.id)),
+  );
+  const islandTriggeredIdsRef = useRef<Set<string>>(
     new Set(state.items.map((item) => item.id)),
   );
   const readItemIdsRef = useRef<Set<string>>(
@@ -750,6 +418,349 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
   const islandPayloadRef = useRef<IslandPayload | null>(islandPayload);
   islandPayloadRef.current = islandPayload;
   const islandHoveringRef = useRef(false);
+  const expandingPendingRef = useRef(false);
+  const expandedVisualOpenRef = useRef(expandedVisualOpen);
+  expandedVisualOpenRef.current = expandedVisualOpen;
+
+  // 贴边垂直拖拽控制器状态（左缘仅沿左缘上下滑动，右缘同理，拖拽自动抑制展开点击）
+  const edgeDragSessionIdRef = useRef(0);
+  const edgeDragPointerIdRef = useRef<number | null>(null);
+  const edgeDragDownScreenXRef = useRef<number | null>(null);
+  const edgeDragDownScreenYRef = useRef<number | null>(null);
+  const edgeDragOriginScreenYRef = useRef<number | null>(null);
+  const edgeDragActiveRef = useRef(false);
+  const edgeDragSuppressClickOnEndRef = useRef(false);
+  const edgeDragBeginPromiseRef = useRef<Promise<void> | null>(null);
+  const edgeDragInFlightPromiseRef = useRef<Promise<void> | null>(null);
+  const edgeDragPendingDeltaRef = useRef<number | null>(null);
+  const edgeDragRafRef = useRef<number | null>(null);
+  const edgeDragTargetRef = useRef<HTMLElement | null>(null);
+  const edgeDragWindowListenersRef = useRef<{
+    move: (e: PointerEvent) => void;
+    up: (e: PointerEvent) => void;
+    cancel: (e: PointerEvent) => void;
+    blur: () => void;
+  } | null>(null);
+  const expandedPanelRef = useRef<HTMLDivElement | null>(null);
+  const suppressHandleClickRef = useRef(false);
+  const suppressHandleClickTimerRef = useRef<number | null>(null);
+
+  const detachEdgeDragWindowListeners = useCallback(() => {
+    if (edgeDragWindowListenersRef.current) {
+      window.removeEventListener('pointermove', edgeDragWindowListenersRef.current.move);
+      window.removeEventListener('pointerup', edgeDragWindowListenersRef.current.up);
+      window.removeEventListener('pointercancel', edgeDragWindowListenersRef.current.cancel);
+      window.removeEventListener('blur', edgeDragWindowListenersRef.current.blur);
+      edgeDragWindowListenersRef.current = null;
+    }
+  }, []);
+
+  const resetEdgeDragLocalState = useCallback(() => {
+    const activePointerId = edgeDragPointerIdRef.current;
+    const captureTarget = edgeDragTargetRef.current;
+    detachEdgeDragWindowListeners();
+    edgeDragTargetRef.current = null;
+    edgeDragSessionIdRef.current += 1;
+    edgeDragPointerIdRef.current = null;
+    edgeDragDownScreenXRef.current = null;
+    edgeDragDownScreenYRef.current = null;
+    edgeDragOriginScreenYRef.current = null;
+    edgeDragPendingDeltaRef.current = null;
+    edgeDragActiveRef.current = false;
+    edgeDragSuppressClickOnEndRef.current = false;
+    edgeDragBeginPromiseRef.current = null;
+    if (edgeDragRafRef.current !== null) {
+      window.cancelAnimationFrame(edgeDragRafRef.current);
+      edgeDragRafRef.current = null;
+    }
+    if (activePointerId !== null && captureTarget) {
+      try {
+        if (captureTarget.hasPointerCapture(activePointerId)) {
+          captureTarget.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // 忽略释放指针捕获异常
+      }
+    }
+    setEdgeDragging(false);
+  }, [detachEdgeDragWindowListeners]);
+
+  const flushEdgeDrag = useCallback(() => {
+    edgeDragRafRef.current = null;
+    if (
+      !edgeDragActiveRef.current ||
+      edgeDragInFlightPromiseRef.current !== null ||
+      edgeDragPendingDeltaRef.current === null
+    ) {
+      return;
+    }
+    const sessionId = edgeDragSessionIdRef.current;
+    const nextDelta = edgeDragPendingDeltaRef.current;
+    edgeDragPendingDeltaRef.current = null;
+    const beginP = edgeDragBeginPromiseRef.current ?? Promise.resolve();
+    const stepP = beginP
+      .then(() => {
+        if (edgeDragSessionIdRef.current !== sessionId) return;
+        return dragShelfY(nextDelta);
+      })
+      .catch(() => {
+        // 忽略单帧拖拽定位失败
+      })
+      .finally(() => {
+        if (edgeDragInFlightPromiseRef.current === stepP) {
+          edgeDragInFlightPromiseRef.current = null;
+        }
+        if (
+          edgeDragSessionIdRef.current === sessionId &&
+          edgeDragActiveRef.current &&
+          edgeDragPendingDeltaRef.current !== null &&
+          edgeDragRafRef.current === null
+        ) {
+          edgeDragRafRef.current = window.requestAnimationFrame(flushEdgeDrag);
+        }
+      });
+    edgeDragInFlightPromiseRef.current = stepP;
+  }, []);
+
+  const processEdgeDragMove = useCallback(
+    (pointerId: number, screenX: number, screenY: number) => {
+      if (
+        edgeDragPointerIdRef.current !== pointerId ||
+        edgeDragDownScreenXRef.current === null ||
+        edgeDragDownScreenYRef.current === null
+      ) {
+        return;
+      }
+      if (!edgeDragActiveRef.current) {
+        const moveDist = Math.hypot(
+          screenX - edgeDragDownScreenXRef.current,
+          screenY - edgeDragDownScreenYRef.current,
+        );
+        if (moveDist < 6) {
+          return;
+        }
+        const captureTarget = edgeDragTargetRef.current;
+        if (captureTarget) {
+          try {
+            captureTarget.setPointerCapture(pointerId);
+          } catch {
+            // 忽略指针捕获异常
+          }
+        }
+        const sessionId = ++edgeDragSessionIdRef.current;
+        edgeDragActiveRef.current = true;
+        edgeDragOriginScreenYRef.current = screenY;
+        setEdgeDragging(true);
+        if (edgeDragSuppressClickOnEndRef.current) {
+          suppressHandleClickRef.current = true;
+        }
+        edgeDragBeginPromiseRef.current = beginShelfYDrag()
+          .then(() => {
+            if (
+              edgeDragSessionIdRef.current !== sessionId &&
+              !edgeDragActiveRef.current
+            ) {
+              void endShelfYDrag().catch(() => {
+                // 忽略会话取消后残留拖拽清理失败
+              });
+            }
+          })
+          .catch(() => {
+            // 忽略预览或窗口未就绪时的起点记录异常
+          });
+      }
+      const originY =
+        edgeDragOriginScreenYRef.current ?? edgeDragDownScreenYRef.current;
+      edgeDragPendingDeltaRef.current = screenY - originY;
+      if (
+        edgeDragRafRef.current === null &&
+        edgeDragInFlightPromiseRef.current === null
+      ) {
+        edgeDragRafRef.current = window.requestAnimationFrame(flushEdgeDrag);
+      }
+    },
+    [flushEdgeDrag],
+  );
+
+  const finishEdgeDrag = useCallback(
+    (pointerId: number, currentTarget?: HTMLElement | null) => {
+      if (edgeDragPointerIdRef.current !== pointerId) return;
+      const captureTarget = currentTarget ?? edgeDragTargetRef.current;
+      detachEdgeDragWindowListeners();
+      edgeDragTargetRef.current = null;
+      const sessionId = edgeDragSessionIdRef.current;
+      const finalPendingDelta = edgeDragPendingDeltaRef.current;
+      edgeDragPointerIdRef.current = null;
+      edgeDragDownScreenXRef.current = null;
+      edgeDragDownScreenYRef.current = null;
+      edgeDragOriginScreenYRef.current = null;
+      edgeDragPendingDeltaRef.current = null;
+      if (edgeDragRafRef.current !== null) {
+        window.cancelAnimationFrame(edgeDragRafRef.current);
+        edgeDragRafRef.current = null;
+      }
+      const wasDragging = edgeDragActiveRef.current;
+      const shouldSuppressClick = edgeDragSuppressClickOnEndRef.current;
+      edgeDragActiveRef.current = false;
+      edgeDragSuppressClickOnEndRef.current = false;
+      if (captureTarget) {
+        try {
+          if (captureTarget.hasPointerCapture(pointerId)) {
+            captureTarget.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // 忽略释放指针捕获异常
+        }
+      }
+      if (!wasDragging) return;
+
+      setEdgeDragging(false);
+      if (shouldSuppressClick) {
+        suppressHandleClickRef.current = true;
+        if (suppressHandleClickTimerRef.current !== null) {
+          window.clearTimeout(suppressHandleClickTimerRef.current);
+        }
+        suppressHandleClickTimerRef.current = window.setTimeout(() => {
+          suppressHandleClickRef.current = false;
+          suppressHandleClickTimerRef.current = null;
+        }, 0);
+      }
+      const beginP = edgeDragBeginPromiseRef.current;
+      const inFlightP = edgeDragInFlightPromiseRef.current;
+      edgeDragBeginPromiseRef.current = null;
+      void Promise.allSettled([
+        beginP ?? Promise.resolve(),
+        inFlightP ?? Promise.resolve(),
+      ]).then(async () => {
+        if (edgeDragSessionIdRef.current !== sessionId) return;
+        if (finalPendingDelta !== null) {
+          try {
+            await dragShelfY(finalPendingDelta);
+          } catch {
+            // 忽略短促快拖终态补发失败
+          }
+          if (edgeDragSessionIdRef.current !== sessionId) return;
+        }
+        try {
+          await endShelfYDrag();
+        } catch {
+          // 忽略持久化失败
+        }
+      });
+    },
+    [detachEdgeDragWindowListeners],
+  );
+
+  const handleEdgeDragPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+        finishEdgeDrag(e.pointerId, e.currentTarget);
+        return;
+      }
+      processEdgeDragMove(e.pointerId, e.screenX, e.screenY);
+    },
+    [finishEdgeDrag, processEdgeDragMove],
+  );
+
+  const handleEdgeDragPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>, ignoreButtons: boolean) => {
+      if (!inTauri) return;
+      if (e.pointerType === 'mouse' && (e.button !== 0 || e.ctrlKey)) return;
+      if (ignoreButtons) {
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.closest('button')) return;
+      }
+      if (suppressHandleClickTimerRef.current !== null) {
+        window.clearTimeout(suppressHandleClickTimerRef.current);
+        suppressHandleClickTimerRef.current = null;
+      }
+      detachEdgeDragWindowListeners();
+      suppressHandleClickRef.current = false;
+      edgeDragTargetRef.current = e.currentTarget;
+      edgeDragPointerIdRef.current = e.pointerId;
+      edgeDragDownScreenXRef.current = e.screenX;
+      edgeDragDownScreenYRef.current = e.screenY;
+      edgeDragOriginScreenYRef.current = null;
+      edgeDragActiveRef.current = false;
+      edgeDragSuppressClickOnEndRef.current = !ignoreButtons;
+      edgeDragPendingDeltaRef.current = null;
+      const onWinMove = (ev: PointerEvent) => {
+        if (ev.pointerType === 'mouse' && (ev.buttons & 1) === 0) {
+          finishEdgeDrag(ev.pointerId);
+          return;
+        }
+        processEdgeDragMove(ev.pointerId, ev.screenX, ev.screenY);
+      };
+      const onWinEnd = (ev: PointerEvent) => {
+        finishEdgeDrag(ev.pointerId);
+      };
+      const onWinBlur = () => {
+        if (edgeDragPointerIdRef.current !== null) {
+          finishEdgeDrag(edgeDragPointerIdRef.current);
+        } else {
+          resetEdgeDragLocalState();
+        }
+      };
+      edgeDragWindowListenersRef.current = {
+        move: onWinMove,
+        up: onWinEnd,
+        cancel: onWinEnd,
+        blur: onWinBlur,
+      };
+      window.addEventListener('pointermove', onWinMove);
+      window.addEventListener('pointerup', onWinEnd);
+      window.addEventListener('pointercancel', onWinEnd);
+      window.addEventListener('blur', onWinBlur);
+    },
+    [
+      detachEdgeDragWindowListeners,
+      finishEdgeDrag,
+      inTauri,
+      processEdgeDragMove,
+      resetEdgeDragLocalState,
+    ],
+  );
+
+  // 收起过渡（150ms）期间主动失焦，兼容不支持 inert 的旧版 macOS WKWebView
+  useEffect(() => {
+    if (expandedVisualOpen) return;
+    const panel = expandedPanelRef.current;
+    const activeEl = document.activeElement;
+    if (panel && activeEl instanceof HTMLElement && panel.contains(activeEl)) {
+      activeEl.blur();
+    }
+  }, [expandedVisualOpen]);
+
+  // 空闲预挂载展开态面板 DOM 并预解码 Logo / 顶层缩略图，避免首次点击展开时冷挂载卡顿
+  useEffect(() => {
+    let cancelled = false;
+    const prewarmImages = () => {
+      if (typeof Image === 'undefined') return;
+      const urls: string[] = ['/qdrop-icon.png'];
+      for (const item of stateRef.current.items.slice(0, 3)) {
+        const thumb = resolveIslandThumb(stateRef.current, item);
+        if (thumb) urls.push(thumb);
+      }
+      for (const url of urls) {
+        const img = new Image();
+        img.src = url;
+        if (typeof img.decode === 'function') {
+          void img.decode().catch(() => {});
+        }
+      }
+    };
+
+    const tid = window.setTimeout(() => {
+      if (cancelled) return;
+      setExpandedPreloaded(true);
+      prewarmImages();
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(tid);
+    };
+  }, []);
 
   const clearIslandTimer = useCallback(() => {
     if (islandTimerRef.current !== null) {
@@ -767,19 +778,88 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
 
   const applyMode = useCallback(
     async (next: ShelfMode, temporaryPeek = false) => {
+      if (
+        next === 'expanded' &&
+        (modeRef.current === 'expanded' || expandingPendingRef.current)
+      ) {
+        return;
+      }
       const reqId = ++modeReqIdRef.current;
+      resetEdgeDragLocalState();
       if (next !== 'island') {
+        islandHoveringRef.current = false;
         clearIslandTimer();
         clearDemoProgress();
       }
       if (next !== 'expanded') {
+        expandingPendingRef.current = false;
+        setHideCollapsedDuringExpand(false);
         setMiniQrOpen(false);
       } else {
         markAllRead();
       }
 
+      // 扩大 OS 窗口（collapsed/island -> expanded）：
+      // 展开面板已在后台以 324×424 预加载并处于 opacity:0 + 贴边位移状态；
+      // 先隐藏收起胶囊并完成宿主窗口扩尺 → 等待 WebView 视口达到 368×468 后再平滑触发 GPU 过渡，
+      // 彻底根治首击卡顿与闪一下终态再播动画的问题。
+      if (next === 'expanded' && modeRef.current !== 'expanded') {
+        expandingPendingRef.current = true;
+        setExpandedPreloaded(true);
+        setHideCollapsedDuringExpand(true);
+        try {
+          await setShelfMode(next, temporaryPeek);
+        } catch {
+          // 忽略预览模式窗口缩放错误
+        }
+        if (modeReqIdRef.current !== reqId) return;
+        await new Promise<void>((resolve) => {
+          let left = 6;
+          const step = () => {
+            if (!inTauri || window.innerWidth >= 300 || left <= 0) {
+              // 再空等 1 帧，确保扩尺后的 WebView2 合成器已提交透明底帧
+              window.requestAnimationFrame(() => resolve());
+              return;
+            }
+            left -= 1;
+            window.requestAnimationFrame(step);
+          };
+          window.requestAnimationFrame(step);
+        });
+        if (modeReqIdRef.current !== reqId) return;
+        expandingPendingRef.current = false;
+        setMode('expanded');
+        modeRef.current = 'expanded';
+        setExpandedVisualOpen(true);
+        return;
+      }
+
+      // 展开态主动收起：先优雅缩回边缘（150ms），再缩小 OS 窗口并显现贴边胶囊
+      if (
+        next === 'collapsed' &&
+        !temporaryPeek &&
+        expandedVisualOpenRef.current
+      ) {
+        setExpandedVisualOpen(false);
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 150);
+        });
+        if (modeReqIdRef.current !== reqId) return;
+        setHideCollapsedDuringExpand(false);
+        setMode('collapsed');
+        modeRef.current = 'collapsed';
+        try {
+          await setShelfMode('collapsed', false);
+        } catch {
+          // 忽略预览模式窗口缩放错误
+        }
+        return;
+      }
+
       // 临时 peek 收起隐藏时先通知宿主隐藏 OS 窗口，避免切 DOM 后闪 1~2 帧胶囊残影
       if (next === 'collapsed' && temporaryPeek) {
+        setExpandedVisualOpen(false);
+        setHideCollapsedDuringExpand(false);
         try {
           await setShelfMode(next, true);
         } catch {
@@ -791,6 +871,8 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         return;
       }
 
+      setHideCollapsedDuringExpand(false);
+      setExpandedVisualOpen(next === 'expanded');
       setMode(next);
       modeRef.current = next;
       try {
@@ -799,7 +881,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         // 忽略预览模式窗口缩放错误
       }
     },
-    [clearDemoProgress, clearIslandTimer, markAllRead],
+    [clearDemoProgress, clearIslandTimer, inTauri, markAllRead, resetEdgeDragLocalState],
   );
 
   const scheduleIslandHide = useCallback(
@@ -824,7 +906,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
 
   const triggerIsland = useCallback(
     (payload: IslandPayload, autoHideDelayMs: number | null) => {
-      if (modeRef.current === 'expanded') return;
+      if (modeRef.current === 'expanded' || expandingPendingRef.current) return;
       const wasIsland = modeRef.current === 'island';
       const temporaryPeek = !stateRef.current.shelf.visible;
 
@@ -834,11 +916,32 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
       setPlaneKey((k) => k + 1);
 
       if (!wasIsland) {
-        setMode('island');
-        modeRef.current = 'island';
-        void setShelfMode('island', temporaryPeek).catch(() => {
-          // 忽略预览环境调用失败
-        });
+        resetEdgeDragLocalState();
+        islandHoveringRef.current = false;
+        const reqId = ++modeReqIdRef.current;
+        void setShelfMode('island', temporaryPeek)
+          .catch(() => {
+            // 忽略预览环境调用失败
+          })
+          .then(() => {
+            if (modeReqIdRef.current !== reqId || modeRef.current === 'expanded') {
+              return;
+            }
+            let left = 6;
+            const step = () => {
+              if (modeReqIdRef.current !== reqId || modeRef.current === 'expanded') {
+                return;
+              }
+              if (!inTauri || window.innerWidth >= 280 || left <= 0) {
+                setMode('island');
+                modeRef.current = 'island';
+                return;
+              }
+              left -= 1;
+              window.requestAnimationFrame(step);
+            };
+            window.requestAnimationFrame(step);
+          });
       }
 
       if (autoHideDelayMs === null) {
@@ -847,30 +950,47 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         scheduleIslandHide(autoHideDelayMs);
       }
     },
-    [clearIslandTimer, scheduleIslandHide],
+    [clearIslandTimer, inTauri, resetEdgeDragLocalState, scheduleIslandHide],
   );
 
-  // 与宿主窗口同步展开/收起状态，但不打断正在展示的灵动岛
+  // 与宿主窗口同步展开/收起状态，但不打断正在展示的灵动岛或正在扩尺中的展开流程
   useEffect(() => {
     if (state.shelf.expanded) {
+      if (expandingPendingRef.current) return;
       if (modeRef.current !== 'expanded') {
+        resetEdgeDragLocalState();
+        islandHoveringRef.current = false;
         clearIslandTimer();
+        setExpandedPreloaded(true);
+        setHideCollapsedDuringExpand(true);
         setMode('expanded');
         modeRef.current = 'expanded';
+        window.requestAnimationFrame(() => {
+          if (modeRef.current === 'expanded') {
+            setExpandedVisualOpen(true);
+          }
+        });
       }
       markAllRead();
-    } else if (modeRef.current === 'expanded') {
+    } else if (modeRef.current === 'expanded' || expandingPendingRef.current) {
+      resetEdgeDragLocalState();
+      modeReqIdRef.current += 1;
+      expandingPendingRef.current = false;
+      islandHoveringRef.current = false;
+      setExpandedVisualOpen(false);
+      setHideCollapsedDuringExpand(false);
       setMode('collapsed');
       modeRef.current = 'collapsed';
       setMiniQrOpen(false);
     }
-  }, [clearIslandTimer, markAllRead, state.shelf.expanded]);
+  }, [clearIslandTimer, markAllRead, resetEdgeDragLocalState, state.shelf.expanded]);
 
   // 同步已读集合与未读角标（首次加载已全部记为已读，清空房间自动归零）
   useEffect(() => {
     if (state.items.length === 0) {
       readItemIdsRef.current.clear();
       seenItemIdsRef.current.clear();
+      islandTriggeredIdsRef.current.clear();
       setUnreadCount(0);
       return;
     }
@@ -921,14 +1041,17 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
       if (!active) return;
       const now = Date.now();
       if (ev.type === 'itemAdded') {
-        if (seenItemIdsRef.current.has(ev.payload.id)) return;
-        seenItemIdsRef.current.add(ev.payload.id);
-        if (modeRef.current === 'expanded') {
-          readItemIdsRef.current.add(ev.payload.id);
-          setUnreadCount(0);
-        } else if (!readItemIdsRef.current.has(ev.payload.id)) {
-          setUnreadCount((c) => c + 1);
+        if (!seenItemIdsRef.current.has(ev.payload.id)) {
+          seenItemIdsRef.current.add(ev.payload.id);
+          if (modeRef.current === 'expanded') {
+            readItemIdsRef.current.add(ev.payload.id);
+            setUnreadCount(0);
+          } else if (!readItemIdsRef.current.has(ev.payload.id)) {
+            setUnreadCount((c) => c + 1);
+          }
         }
+        if (islandTriggeredIdsRef.current.has(ev.payload.id)) return;
+        islandTriggeredIdsRef.current.add(ev.payload.id);
         pruneRecentMap(recentHotkeyItemIdsRef.current, now);
         // 若刚因含 itemId 的热键触发展示过，跳过重复覆盖重播飞机
         if (recentHotkeyItemIdsRef.current.has(ev.payload.id)) {
@@ -1015,13 +1138,21 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
       if (deckDragResetTimerRef.current !== null) {
         window.clearTimeout(deckDragResetTimerRef.current);
       }
+      if (edgeDragRafRef.current !== null) {
+        window.cancelAnimationFrame(edgeDragRafRef.current);
+      }
+      if (suppressHandleClickTimerRef.current !== null) {
+        window.clearTimeout(suppressHandleClickTimerRef.current);
+      }
+      detachEdgeDragWindowListeners();
+      edgeDragTargetRef.current = null;
       if (deckWindowListenersRef.current) {
         window.removeEventListener('pointerup', deckWindowListenersRef.current.up);
         window.removeEventListener('pointercancel', deckWindowListenersRef.current.cancel);
         deckWindowListenersRef.current = null;
       }
     };
-  }, [clearDemoProgress, clearIslandTimer]);
+  }, [clearDemoProgress, clearIslandTimer, detachEdgeDragWindowListeners]);
 
   const handleCopyMiniUrl = async () => {
     const target = state.qrUrl || state.serverUrl;
@@ -1037,7 +1168,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         copyTimerRef.current = null;
       }, 1600);
     } catch {
-      notify('warning', '复制失败', '请手动框选链接后按 Ctrl+C 复制');
+      notify('warning', '复制失败', `请手动框选链接后按 ${COPY_SHORTCUT_LABEL} 复制`);
     }
   };
 
@@ -1046,7 +1177,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     void subscribeFileDragDrop({
       onDragState: (active) => {
         setDragging(active);
-        if (active && modeRef.current !== 'expanded') {
+        if (active && modeRef.current !== 'expanded' && !expandingPendingRef.current) {
           void applyMode('expanded', false);
         }
       },
@@ -1101,10 +1232,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
       if (undoTimerRef.current !== null) {
         window.clearTimeout(undoTimerRef.current);
       }
-      const raw = item.fileMeta?.fileName ?? item.textContent ?? item.title ?? '';
-      const compact = raw.replace(/\s+/g, ' ').trim();
-      const preview =
-        compact.length > 22 ? `${compact.slice(0, 22)}…` : compact || item.title;
+      const preview = getItemDisplayLabel(item, 22);
       const bannerId = `undo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       setUndoBanner({
         id: bannerId,
@@ -1150,6 +1278,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
 
     if (scenario === 0) {
       const firstImage = stateRef.current.items.find((i) => i.kind === 'image');
+      const firstItem = stateRef.current.items[0];
       triggerIsland(
         {
           id: `demo_sent_${Date.now()}`,
@@ -1157,8 +1286,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
           actionLabel: '已飞传至手机',
           subtitle:
             firstImage?.fileMeta?.fileName ??
-            stateRef.current.items[0]?.title ??
-            'QDrop_设计稿终版.fig',
+            (firstItem ? getItemDisplayLabel(firstItem) : 'QDrop_设计稿终版.fig'),
           kind: firstImage ? 'image' : 'file',
           progress: 100,
           thumbUrl: firstImage
@@ -1295,7 +1423,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     try {
       await revealInExplorer(localPath);
     } catch (err) {
-      notify('error', '打开文件夹失败', String(err));
+      notify('error', `${OPEN_FOLDER_LABEL}失败`, String(err));
     }
   };
 
@@ -1361,7 +1489,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
 
   const handleDeckPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (totalDeckItems <= 1) return;
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.pointerType === 'mouse' && (e.button !== 0 || e.ctrlKey)) return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button')) return;
     if (deckDragResetTimerRef.current !== null) {
@@ -1401,14 +1529,33 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     finishDeckPointer(e.pointerId);
   };
 
+  // 触控板/滚轮惯性防连翻：120ms 静默复位累计值，单次翻卡后冷却 280ms，累计阈值 44px 触发一格
   deckWheelHandlerRef.current = (e: WheelEvent) => {
     if (totalDeckItems <= 1) return;
-    if (Math.abs(e.deltaY) < 4) return;
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    if (e.deltaY === 0) return;
     e.preventDefault();
     const now = performance.now();
-    if (now - lastWheelFlipAtRef.current < 130) return;
-    lastWheelFlipAtRef.current = now;
-    stepDeck(e.deltaY > 0 ? 1 : -1);
+    if (now - lastWheelEventTsRef.current > 120) {
+      wheelDeltaAccRef.current = 0;
+    }
+    lastWheelEventTsRef.current = now;
+    if (now - lastWheelFlipAtRef.current < 280) {
+      return;
+    }
+    if (
+      wheelDeltaAccRef.current !== 0 &&
+      Math.sign(e.deltaY) !== Math.sign(wheelDeltaAccRef.current)
+    ) {
+      wheelDeltaAccRef.current = 0;
+    }
+    wheelDeltaAccRef.current += e.deltaY;
+    if (Math.abs(wheelDeltaAccRef.current) >= 44) {
+      const dir = wheelDeltaAccRef.current > 0 ? 1 : -1;
+      wheelDeltaAccRef.current = 0;
+      lastWheelFlipAtRef.current = now;
+      stepDeck(dir);
+    }
   };
 
   useEffect(() => {
@@ -1421,309 +1568,336 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
     return () => {
       el.removeEventListener('wheel', handler);
     };
-  }, [mode, miniQrOpen]);
+  }, [expandedPreloaded, mode, miniQrOpen]);
 
-  /* ==================== 灵动岛态：Apple Dynamic Island × 青蓝水滴 ==================== */
-  if (mode === 'island' && islandPayload) {
-    const pct = Math.min(100, Math.max(0, islandPayload.progress));
-    const dashOffset = RING_CIRCUMFERENCE * (1 - pct / 100);
-    const isDone = islandPayload.phase === 'done';
-    const isError = islandPayload.phase === 'error';
-    const ringGradId = isDone
-      ? 'qdrop-island-ring-done'
-      : isError
-        ? 'qdrop-island-ring-err'
-        : 'qdrop-island-ring-brand';
-    const islandPrimaryTitle = islandPayload.localPath
-      ? '点击直接打开预览'
-      : islandPayload.textContent
-        ? '点击复制文本'
-        : '点击展开 QDrop 悬浮投送舱';
+  const pct = islandPayload ? Math.min(100, Math.max(0, islandPayload.progress)) : 0;
+  const dashOffset = RING_CIRCUMFERENCE * (1 - pct / 100);
+  const isIslandDone = islandPayload?.phase === 'done';
+  const isIslandError = islandPayload?.phase === 'error';
+  const ringGradId = isIslandDone
+    ? 'qdrop-island-ring-done'
+    : isIslandError
+      ? 'qdrop-island-ring-err'
+      : 'qdrop-island-ring-brand';
+  const islandPrimaryTitle = islandPayload?.localPath
+    ? '点击直接打开预览'
+    : islandPayload?.textContent
+      ? '点击复制文本'
+      : '点击展开 QDrop 悬浮投送舱';
 
-    return (
-      <div
-        className={`relative flex h-full w-full items-center ${
-          inTauri
-            ? dockLeft
-              ? 'justify-start px-2.5 py-2'
-              : 'justify-end px-2.5 py-2'
-            : 'min-h-screen flex-col justify-center gap-4 px-4'
-        }`}
-        style={{ background: 'transparent' }}
-      >
-        <style>{ISLAND_STYLES}</style>
-        <div
-          onMouseEnter={() => {
-            islandHoveringRef.current = true;
-            clearIslandTimer();
-          }}
-          onMouseLeave={() => {
-            islandHoveringRef.current = false;
-            if (
-              modeRef.current === 'island' &&
-              islandPayloadRef.current?.phase !== 'transferring'
-            ) {
-              scheduleIslandHide(ISLAND_HOVER_RESUME_MS);
-            }
-          }}
-          className={`flex h-[66px] w-[288px] max-w-full items-center gap-1.5 rounded-full px-2.5 qdrop-island-surface ${
-            isDone
-              ? 'qdrop-island-surface-done'
-              : isError
-                ? 'qdrop-island-surface-error'
-                : ''
-          } ${dockLeft ? 'qdrop-island-pop-left' : 'qdrop-island-pop-right'}`}
-        >
-          {/* 主体可点击区：左侧缩略图/图标 + 中部标题 */}
-          <button
-            type="button"
-            onClick={() => void handleIslandPrimaryClick()}
-            className="group flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-full py-1 pl-0.5 pr-1 text-left transition-transform duration-150 hover:scale-[1.01] active:scale-[0.985]"
-            title={islandPrimaryTitle}
-            aria-label={`${islandPayload.actionLabel}：${islandPayload.subtitle}`}
-          >
-            {/* 左侧：缩略图 / 图标 + SVG 环形流光进度圈 */}
-            <div className="relative flex h-12 w-12 shrink-0 items-center justify-center">
-              <svg
-                viewBox="0 0 48 48"
-                className="absolute inset-0 h-full w-full -rotate-90"
-                aria-hidden="true"
-              >
-                <defs>
-                  <linearGradient
-                    id="qdrop-island-ring-brand"
-                    x1="0%"
-                    y1="0%"
-                    x2="100%"
-                    y2="100%"
-                  >
-                    <stop offset="0%" stopColor="#00E5D4" />
-                    <stop offset="100%" stopColor="#0D6EFF" />
-                  </linearGradient>
-                  <linearGradient
-                    id="qdrop-island-ring-done"
-                    x1="0%"
-                    y1="0%"
-                    x2="100%"
-                    y2="100%"
-                  >
-                    <stop offset="0%" stopColor="#10B981" />
-                    <stop offset="100%" stopColor="#00E5D4" />
-                  </linearGradient>
-                  <linearGradient
-                    id="qdrop-island-ring-err"
-                    x1="0%"
-                    y1="0%"
-                    x2="100%"
-                    y2="100%"
-                  >
-                    <stop offset="0%" stopColor="#F43F5E" />
-                    <stop offset="100%" stopColor="#FB7185" />
-                  </linearGradient>
-                </defs>
-                <circle
-                  cx="24"
-                  cy="24"
-                  r={RING_RADIUS}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.4"
-                  style={{ color: 'var(--border-default)', opacity: 0.55 }}
-                />
-                <circle
-                  cx="24"
-                  cy="24"
-                  r={RING_RADIUS}
-                  fill="none"
-                  stroke={`url(#${ringGradId})`}
-                  strokeWidth="2.8"
-                  strokeLinecap="round"
-                  strokeDasharray={RING_CIRCUMFERENCE}
-                  strokeDashoffset={dashOffset}
-                  className={
-                    islandPayload.phase === 'transferring'
-                      ? 'qdrop-island-glow-ring transition-[stroke-dashoffset] duration-200 ease-out'
-                      : 'transition-[stroke-dashoffset] duration-300 ease-out'
-                  }
-                />
-              </svg>
-
-              <div
-                className="flex h-[35px] w-[35px] items-center justify-center overflow-hidden rounded-full"
-                style={{
-                  background: 'var(--brand-gradient-soft)',
-                  color: isDone
-                    ? 'var(--status-success)'
-                    : isError
-                      ? 'var(--status-danger)'
-                      : 'var(--text-brand)',
-                }}
-              >
-                {islandPayload.thumbUrl && !thumbFailed ? (
-                  <img
-                    src={islandPayload.thumbUrl}
-                    alt=""
-                    onError={() => setThumbFailed(true)}
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  islandIconFor(islandPayload.kind)
-                )}
-              </div>
-            </div>
-
-            {/* 中部：超简洁两行 */}
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <span
-                  className={`font-mono-tabular inline-flex max-w-full items-center truncate rounded-full px-2 py-[2px] text-[10.5px] font-semibold leading-tight ${
-                    isDone
-                      ? 'qdrop-island-chip-done'
-                      : isError
-                        ? 'qdrop-island-chip-error'
-                        : 'qdrop-island-chip'
-                  }`}
-                >
-                  {islandPayload.actionLabel}
-                </span>
-              </div>
-              <p
-                className="mt-1 truncate text-[12px] font-medium leading-tight"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {islandPayload.subtitle}
-              </p>
-            </div>
-          </button>
-
-          {/* 右侧：独立展开悬浮投送舱小按钮 */}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              void applyMode('expanded', false);
-            }}
-            className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-inset)] active:scale-95"
-            title="展开悬浮投送舱"
-            aria-label="展开悬浮投送舱"
-          >
-            <PaperPlaneGlyph phase={islandPayload.phase} animKey={planeKey} />
-          </button>
-        </div>
-
-        {!inTauri && (
-          <button
-            type="button"
-            onClick={handleTestIsland}
-            className="glass-pill flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium transition hover:scale-105 active:scale-95"
-            style={{ color: 'var(--text-brand)' }}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>切换测试灵动岛</span>
-          </button>
-        )}
-      </div>
-    );
-  }
-
-  /* ==================== 收起态：贴边青蓝呼吸微光胶囊条 ==================== */
-  if (mode === 'collapsed') {
-    return (
-      <div
-        className={`relative flex h-full w-full items-center ${
-          inTauri
-            ? dockLeft
-              ? 'justify-start pl-0'
-              : 'justify-end pr-0'
-            : 'min-h-screen flex-col justify-center gap-5'
-        }`}
-        style={{ background: 'transparent' }}
-      >
-        <style>{ISLAND_STYLES}</style>
-        <button
-          type="button"
-          onClick={() => void applyMode('expanded', false)}
-          className={`animate-capsule-breathe qdrop-shelf-handle ${
-            pauseCapsuleBreathe ? 'capsule-breathe-paused' : ''
-          } ${
-            dockLeft ? 'qdrop-shelf-handle-left' : 'qdrop-shelf-handle-right'
-          } group relative flex h-[60px] w-11 cursor-pointer items-center justify-center gap-0.5 border border-white/25 text-white ${
-            inTauri
-              ? dockLeft
-                ? 'rounded-r-full rounded-l-md pl-0.5 pr-1'
-                : 'rounded-l-full rounded-r-md pl-1 pr-0.5'
-              : 'rounded-full'
-          }`}
-          style={{
-            background: 'var(--brand-gradient)',
-          }}
-          title="点击展开 QDrop 悬浮舱"
-          aria-label="点击展开 QDrop 悬浮舱"
-        >
-          {!dockLeft && (
-            <ChevronLeft className="h-3.5 w-3.5 shrink-0 text-white/90 transition-transform duration-150 group-hover:-translate-x-0.5" />
-          )}
-          <span className="h-5 w-1 shrink-0 rounded-full bg-white/90 shadow-xs transition-all duration-150 group-hover:h-6 group-hover:bg-white" />
-          {dockLeft && (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-white/90 transition-transform duration-150 group-hover:translate-x-0.5" />
-          )}
-          {unreadCount > 0 && (
-            <span
-              className={`font-mono-tabular absolute -top-1.5 flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-white px-1 text-[10px] font-bold text-[#0D6EFF] shadow-sm ${
-                dockLeft ? '-right-1' : '-left-1'
-              }`}
-            >
-              {unreadCount > 99 ? '99+' : unreadCount}
-            </span>
-          )}
-        </button>
-
-        {!inTauri && (
-          <button
-            type="button"
-            onClick={handleTestIsland}
-            className="glass-pill fixed bottom-6 flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[11.5px] font-medium transition hover:scale-105 active:scale-95"
-            style={{ color: 'var(--text-brand)' }}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>测试灵动岛</span>
-          </button>
-        )}
-      </div>
-    );
-  }
-
-  /* ==================== 展开态：轻盈叠放卡片悬浮投送舱 ==================== */
   return (
     <div
-      className={`relative flex h-full w-full items-center justify-center p-2 ${
-        inTauri ? '' : 'min-h-screen flex-col gap-3'
+      className={`relative h-full w-full overflow-hidden ${
+        inTauri ? '' : 'min-h-screen'
       }`}
       style={{ background: 'transparent' }}
     >
-      <style>{ISLAND_STYLES}</style>
-      <div
-        className={`glass-elevated qdrop-shelf-shell animate-panel-in flex h-full max-h-[424px] w-full max-w-[324px] flex-col overflow-hidden rounded-[26px] transition-all duration-200 ${
-          dragging ? 'animate-drop-glow' : ''
-        }`}
-      >
-        {/* 顶部控制栏 */}
+      {/* ==================== 1. 灵动岛态：Apple Dynamic Island × 青蓝水滴 ==================== */}
+      {mode === 'island' && islandPayload && !hideCollapsedDuringExpand && (
         <div
-          data-tauri-drag-region
-          className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3"
+          className={`relative flex h-full w-full items-center ${
+            inTauri
+              ? dockLeft
+                ? 'justify-start px-[22px] py-[23px]'
+                : 'justify-end px-[22px] py-[23px]'
+              : 'min-h-screen flex-col justify-center gap-4 px-4'
+          }`}
+          style={{ background: 'transparent' }}
+        >
+          <div
+            onMouseEnter={() => {
+              islandHoveringRef.current = true;
+              clearIslandTimer();
+            }}
+            onMouseLeave={() => {
+              islandHoveringRef.current = false;
+              if (
+                modeRef.current === 'island' &&
+                islandPayloadRef.current?.phase !== 'transferring'
+              ) {
+                scheduleIslandHide(ISLAND_HOVER_RESUME_MS);
+              }
+            }}
+            className={`flex h-[66px] w-[288px] max-w-full items-center gap-1.5 rounded-full px-2.5 qdrop-island-surface ${
+              isIslandDone
+                ? 'qdrop-island-surface-done'
+                : isIslandError
+                  ? 'qdrop-island-surface-error'
+                  : ''
+            } ${dockLeft ? 'qdrop-island-pop-left' : 'qdrop-island-pop-right'}`}
+          >
+            {/* 主体可点击区：左侧缩略图/图标 + 中部标题 */}
+            <button
+              type="button"
+              onClick={() => void handleIslandPrimaryClick()}
+              className="group flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-full py-1 pl-0.5 pr-1 text-left transition-transform duration-150 hover:scale-[1.01] active:scale-[0.985]"
+              title={islandPrimaryTitle}
+              aria-label={`${islandPayload.actionLabel}：${islandPayload.subtitle}`}
+            >
+              {/* 左侧：缩略图 / 图标 + SVG 环形流光进度圈 */}
+              <div className="relative flex h-12 w-12 shrink-0 items-center justify-center">
+                <svg
+                  viewBox="0 0 48 48"
+                  className="absolute inset-0 h-full w-full -rotate-90"
+                  aria-hidden="true"
+                >
+                  <defs>
+                    <linearGradient
+                      id="qdrop-island-ring-brand"
+                      x1="0%"
+                      y1="0%"
+                      x2="100%"
+                      y2="100%"
+                    >
+                      <stop offset="0%" stopColor="#00E5D4" />
+                      <stop offset="100%" stopColor="#0D6EFF" />
+                    </linearGradient>
+                    <linearGradient
+                      id="qdrop-island-ring-done"
+                      x1="0%"
+                      y1="0%"
+                      x2="100%"
+                      y2="100%"
+                    >
+                      <stop offset="0%" stopColor="#10B981" />
+                      <stop offset="100%" stopColor="#00E5D4" />
+                    </linearGradient>
+                    <linearGradient
+                      id="qdrop-island-ring-err"
+                      x1="0%"
+                      y1="0%"
+                      x2="100%"
+                      y2="100%"
+                    >
+                      <stop offset="0%" stopColor="#F43F5E" />
+                      <stop offset="100%" stopColor="#FB7185" />
+                    </linearGradient>
+                  </defs>
+                  <circle
+                    cx="24"
+                    cy="24"
+                    r={RING_RADIUS}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    style={{ color: 'var(--border-default)', opacity: 0.55 }}
+                  />
+                  <circle
+                    cx="24"
+                    cy="24"
+                    r={RING_RADIUS}
+                    fill="none"
+                    stroke={`url(#${ringGradId})`}
+                    strokeWidth="2.8"
+                    strokeLinecap="round"
+                    strokeDasharray={RING_CIRCUMFERENCE}
+                    strokeDashoffset={dashOffset}
+                    className={
+                      islandPayload.phase === 'transferring'
+                        ? 'qdrop-island-glow-ring transition-[stroke-dashoffset] duration-200 ease-out'
+                        : 'transition-[stroke-dashoffset] duration-300 ease-out'
+                    }
+                  />
+                </svg>
+
+                <div
+                  className="flex h-[35px] w-[35px] items-center justify-center overflow-hidden rounded-full"
+                  style={{
+                    background: 'var(--brand-gradient-soft)',
+                    color: isIslandDone
+                      ? 'var(--status-success)'
+                      : isIslandError
+                        ? 'var(--status-danger)'
+                        : 'var(--text-brand)',
+                  }}
+                >
+                  {islandPayload.thumbUrl && !thumbFailed ? (
+                    <img
+                      src={islandPayload.thumbUrl}
+                      alt=""
+                      onError={() => setThumbFailed(true)}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    islandIconFor(islandPayload.kind)
+                  )}
+                </div>
+              </div>
+
+              {/* 中部：超简洁两行 */}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`font-mono-tabular inline-flex max-w-full items-center rounded-full px-2 py-[2px] text-[10.5px] font-semibold leading-snug ${
+                      isIslandDone
+                        ? 'qdrop-island-chip-done'
+                        : isIslandError
+                          ? 'qdrop-island-chip-error'
+                          : 'qdrop-island-chip'
+                    }`}
+                  >
+                    <span className="min-w-0 truncate">{islandPayload.actionLabel}</span>
+                  </span>
+                </div>
+                <p
+                  className="mt-1 truncate text-[12px] font-medium leading-snug"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {islandPayload.subtitle}
+                </p>
+              </div>
+            </button>
+
+            {/* 右侧：独立展开悬浮投送舱小按钮 */}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void applyMode('expanded', false);
+              }}
+              className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-inset)] active:scale-95"
+              title="展开悬浮投送舱"
+              aria-label="展开悬浮投送舱"
+            >
+              <PaperPlaneGlyph phase={islandPayload.phase} animKey={planeKey} />
+            </button>
+          </div>
+
+          {!inTauri && (
+            <button
+              type="button"
+              onClick={handleTestIsland}
+              className="glass-pill flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium transition hover:scale-105 active:scale-95"
+              style={{ color: 'var(--text-brand)' }}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>切换测试灵动岛</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* ==================== 2. 收起态：贴边青蓝呼吸微光胶囊条 ==================== */}
+      {mode === 'collapsed' && !hideCollapsedDuringExpand && (
+        <div
+          className={`relative flex h-full w-full items-center ${
+            inTauri
+              ? dockLeft
+                ? 'justify-start pl-0'
+                : 'justify-end pr-0'
+              : 'min-h-screen flex-col justify-center gap-5'
+          }`}
+          style={{ background: 'transparent' }}
+        >
+          <button
+            type="button"
+            onPointerDown={(e) => handleEdgeDragPointerDown(e, false)}
+            onPointerMove={handleEdgeDragPointerMove}
+            onPointerUp={(e) => finishEdgeDrag(e.pointerId, e.currentTarget)}
+            onPointerCancel={(e) => finishEdgeDrag(e.pointerId, e.currentTarget)}
+            onLostPointerCapture={(e) => finishEdgeDrag(e.pointerId)}
+            onClick={() => {
+              if (suppressHandleClickRef.current) {
+                suppressHandleClickRef.current = false;
+                return;
+              }
+              void applyMode('expanded', false);
+            }}
+            className={`animate-capsule-breathe qdrop-shelf-handle touch-none select-none ${
+              pauseCapsuleBreathe ? 'capsule-breathe-paused' : ''
+            } ${
+              dockLeft ? 'qdrop-shelf-handle-left' : 'qdrop-shelf-handle-right'
+            } ${
+              edgeDragging ? 'qdrop-shelf-handle-dragging cursor-ns-resize' : 'cursor-pointer'
+            } group relative flex h-[60px] w-11 items-center justify-center gap-0.5 border border-white/25 text-white ${
+              inTauri
+                ? dockLeft
+                  ? 'rounded-r-full rounded-l-md pl-0.5 pr-1'
+                  : 'rounded-l-full rounded-r-md pl-1 pr-0.5'
+                : 'rounded-full'
+            }`}
+            style={{
+              background: 'var(--brand-gradient)',
+            }}
+            title="点击展开 · 沿屏幕边缘上下拖动调整位置"
+            aria-label="点击展开或沿屏幕边缘上下拖动 QDrop 悬浮舱"
+          >
+            {!dockLeft && (
+              <ChevronLeft className="h-3.5 w-3.5 shrink-0 text-white/90 transition-transform duration-150 group-hover:-translate-x-0.5" />
+            )}
+            <span className="h-5 w-1 shrink-0 rounded-full bg-white/90 shadow-xs transition-all duration-150 group-hover:h-6 group-hover:bg-white" />
+            {dockLeft && (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-white/90 transition-transform duration-150 group-hover:translate-x-0.5" />
+            )}
+            {unreadCount > 0 && (
+              <span
+                className={`font-mono-tabular absolute -top-1.5 flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-white px-1 text-[10px] font-bold text-[#0D6EFF] shadow-sm ${
+                  dockLeft ? '-right-1' : '-left-1'
+                }`}
+              >
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )}
+          </button>
+
+          {!inTauri && (
+            <button
+              type="button"
+              onClick={handleTestIsland}
+              className="glass-pill fixed bottom-6 flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[11.5px] font-medium transition hover:scale-105 active:scale-95"
+              style={{ color: 'var(--text-brand)' }}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>测试灵动岛</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* ==================== 3. 展开态：预加载保活 + 纯 GPU 弹簧过渡（零首击卡顿、零闪终态） ==================== */}
+      {(expandedPreloaded || mode === 'expanded') && (
+        <div
+          ref={expandedPanelRef}
+          className={`fixed inset-0 flex items-center justify-center ${
+            inTauri ? '' : 'flex-col gap-3'
+          } ${expandedVisualOpen ? '' : 'pointer-events-none'}`}
+          style={{ background: 'transparent' }}
+          aria-hidden={!expandedVisualOpen}
+          inert={!expandedVisualOpen}
+        >
+          <div
+            className={`qdrop-shelf-shell qdrop-shelf-panel-transition flex h-[424px] w-[324px] shrink-0 flex-col overflow-hidden rounded-[26px] ${
+              expandedVisualOpen
+                ? 'qdrop-shelf-panel-open'
+                : dockLeft
+                  ? 'qdrop-shelf-panel-closed-left'
+                  : 'qdrop-shelf-panel-closed-right'
+            } ${dragging ? 'animate-drop-glow' : ''}`}
+          >
+        {/* 顶部控制栏（仅沿停靠侧屏幕边缘上下拖动，不脱离贴边） */}
+        <div
+          onPointerDown={(e) => handleEdgeDragPointerDown(e, true)}
+          onPointerMove={handleEdgeDragPointerMove}
+          onPointerUp={(e) => finishEdgeDrag(e.pointerId, e.currentTarget)}
+          onPointerCancel={(e) => finishEdgeDrag(e.pointerId, e.currentTarget)}
+          onLostPointerCapture={(e) => finishEdgeDrag(e.pointerId)}
+          title={inTauri ? '沿屏幕边缘上下拖动调整位置' : undefined}
+          className={`flex h-11 shrink-0 touch-none select-none items-center justify-between gap-2 border-b px-3 ${
+            inTauri ? 'cursor-ns-resize' : ''
+          }`}
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5">
-            <BrandLogo size={18} />
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="pointer-events-none flex shrink-0 items-center">
+              <BrandLogo size={18} />
+            </span>
             <span
-              data-tauri-drag-region
               className="shrink-0 whitespace-nowrap text-[13px] font-semibold tracking-tight"
               style={{ color: 'var(--text-primary)' }}
             >
               QDrop
             </span>
             <span
-              data-tauri-drag-region
               className="shrink-0 whitespace-nowrap rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-tight"
               style={{
                 background: 'var(--bg-inset)',
@@ -1735,7 +1909,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             </span>
             {unreadCount > 0 && (
               <span
-                className="font-mono-tabular shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
+                className="font-mono-tabular pointer-events-none shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-semibold"
                 style={{
                   background: 'var(--brand-gradient-soft)',
                   color: 'var(--text-brand)',
@@ -1759,23 +1933,10 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             </button>
             <button
               type="button"
-              onClick={() => setMiniQrOpen((v) => !v)}
-              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
-              style={{
-                color: miniQrOpen ? 'var(--text-brand)' : 'var(--text-secondary)',
-                background: miniQrOpen ? 'var(--brand-gradient-soft)' : 'transparent',
-              }}
-              title="切换迷你二维码"
-              aria-label="切换迷你二维码"
-            >
-              <QrCode className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
               onClick={() => void applyMode('collapsed', false)}
               className={`qdrop-collapse-btn ${
                 dockLeft ? 'qdrop-collapse-btn-left' : 'qdrop-collapse-btn-right'
-              } ml-0.5 flex h-7 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-semibold leading-none`}
+              } ml-0.5 flex h-7 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-semibold leading-tight`}
               title="收起悬浮舱至屏幕边缘"
               aria-label="收起悬浮舱"
             >
@@ -1960,7 +2121,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
                   className="mb-1 flex h-[22px] items-center justify-between px-0.5"
                 >
                   <span
-                    className="font-mono-tabular text-[10.5px] font-medium leading-none"
+                    className="font-mono-tabular text-[10.5px] font-medium leading-tight"
                     style={{ color: 'var(--text-tertiary)' }}
                   >
                     {totalDeckItems > 0
@@ -2048,12 +2209,12 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
                         topThumbUrl !== null &&
                         !failedStackThumbIds[item.id];
                       const topLocalPath = item.fileMeta?.localPath ?? null;
-                      const displayName = item.fileMeta?.fileName ?? item.title;
+                      const displayName = getItemDisplayLabel(item);
                       const topTooltip = topLocalPath
-                        ? '点击打开预览'
+                        ? `${displayName} · 点击打开预览`
                         : item.textContent
-                          ? '点击复制'
-                          : '点击在主窗查看';
+                          ? `${displayName} · 点击复制`
+                          : `${displayName} · 点击在主窗查看`;
                       return (
                         <div
                           key={item.id}
@@ -2192,8 +2353,8 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
                                       }}
                                       className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-[var(--bg-inset)]"
                                       style={{ color: 'var(--text-tertiary)' }}
-                                      title="打开所在文件夹"
-                                      aria-label="打开所在文件夹"
+                                      title={REVEAL_FILE_LABEL}
+                                      aria-label={REVEAL_FILE_LABEL}
                                     >
                                       <FolderOpen className="h-3 w-3" />
                                     </button>
@@ -2219,8 +2380,8 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
                               <span
                                 className={`min-w-0 flex-1 truncate font-medium ${
                                   depth === 1
-                                    ? 'text-[10.5px] leading-[16px]'
-                                    : 'text-[10px] leading-[15px]'
+                                    ? 'text-[10.5px] leading-[17px]'
+                                    : 'text-[10px] leading-[17px]'
                                 }`}
                                 style={{ color: 'var(--text-secondary)' }}
                               >
@@ -2228,7 +2389,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
                               </span>
                               {depth === 1 && (
                                 <span
-                                  className="font-mono-tabular shrink-0 text-[9.5px] leading-[16px]"
+                                  className="font-mono-tabular shrink-0 text-[9.5px] leading-[17px]"
                                   style={{ color: 'var(--text-tertiary)' }}
                                 >
                                   {item.fileMeta
@@ -2247,7 +2408,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             </>
           )}
 
-          {/* 展开态底缘轻量撤回条（绝对定位，不撑破 340×440 高度、不挤压主内容） */}
+          {/* 展开态底缘轻量撤回条（绝对定位，不撑破 324×424 卡片高度、不挤压主内容） */}
           {undoBanner && (
             <div
               role="status"
@@ -2343,7 +2504,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         </div>
       </div>
 
-      {!inTauri && (
+      {!inTauri && expandedVisualOpen && (
         <button
           type="button"
           onClick={() => {
@@ -2358,10 +2519,13 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
           <span>测试灵动岛</span>
         </button>
       )}
+        </div>
+      )}
     </div>
   );
 }
 
+/** 悬浮舱内嵌活跃传输进度条：独立订阅 `usePrimaryActiveTransfer` 实现高频重绘隔离。 */
 function ShelfActiveTransferBar() {
   const activeTransfer = usePrimaryActiveTransfer();
   if (!activeTransfer) return null;

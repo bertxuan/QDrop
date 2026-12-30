@@ -7,6 +7,7 @@
 let sharedCtx: AudioContext | null = null;
 let cachedNoiseBuffer: AudioBuffer | null = null;
 
+/** 惰性获取并复用全局单例 `AudioContext`（关闭态时自动重建并清空噪波缓冲）。 */
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   const AudioCtor =
@@ -21,12 +22,14 @@ function getAudioContext(): AudioContext | null {
   return sharedCtx;
 }
 
+/** 若浏览器/WebView 策略将音频上下文挂起，则在用户手势路径内异步恢复。 */
 function resumeIfSuspended(ctx: AudioContext): void {
   if (ctx.state === 'suspended') {
     void ctx.resume().catch(() => {});
   }
 }
 
+/** 按当前采样率缓存 0.45s 一阶低通塑形的柔和噪波缓冲，避免每次发射重复分配样本数组。 */
 function getSoftNoiseBuffer(ctx: AudioContext): AudioBuffer {
   if (cachedNoiseBuffer && cachedNoiseBuffer.sampleRate === ctx.sampleRate) {
     return cachedNoiseBuffer;
@@ -43,6 +46,18 @@ function getSoftNoiseBuffer(ctx: AudioContext): AudioBuffer {
   }
   cachedNoiseBuffer = buffer;
   return buffer;
+}
+
+/** 预热 Web Audio 硬件上下文与噪波缓存，避免首次雷达发射光球时同步初始化 AudioContext 掉帧 */
+export function prewarmSoundEngine(): void {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    resumeIfSuspended(ctx);
+    getSoftNoiseBuffer(ctx);
+  } catch {
+    // 静音或环境限制时静默忽略
+  }
 }
 
 /** 极轻清脆的 18ms 水珠刻度「嗒」（切换页签 / 拖动经过刻度） */
@@ -169,6 +184,87 @@ export function playCometLaunch(): void {
     oscGain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.32);
+  } catch {
+    // 静音或环境限制时静默忽略
+  }
+}
+
+/** 声呐扫描专用探测音：清澈水下/星际雷达「叮——」主脉冲 + 与 210ms / 420ms 三圈波纹同步的两次多普勒回声 */
+export function playSonarPing(): void {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    resumeIfSuspended(ctx);
+
+    const now = ctx.currentTime;
+
+    // 1. 主探测脉冲（E6 1320Hz 清澈基频 + 瞬态亮泛音 + 温润低八度共鸣）
+    const mainOsc = ctx.createOscillator();
+    const mainGain = ctx.createGain();
+    mainOsc.type = 'sine';
+    mainOsc.frequency.setValueAtTime(1365, now);
+    mainOsc.frequency.exponentialRampToValueAtTime(1320, now + 0.018);
+
+    mainGain.gain.setValueAtTime(0.0001, now);
+    mainGain.gain.exponentialRampToValueAtTime(0.062, now + 0.008);
+    mainGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.68);
+
+    mainOsc.connect(mainGain);
+    mainGain.connect(ctx.destination);
+    mainOsc.start(now);
+    mainOsc.stop(now + 0.72);
+
+    // 高八度晶莹起音泛音（塑造清脆声呐金属感）
+    const overtone = ctx.createOscillator();
+    const overtoneGain = ctx.createGain();
+    overtone.type = 'sine';
+    overtone.frequency.setValueAtTime(2640, now);
+
+    overtoneGain.gain.setValueAtTime(0.0001, now);
+    overtoneGain.gain.exponentialRampToValueAtTime(0.015, now + 0.006);
+    overtoneGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+
+    overtone.connect(overtoneGain);
+    overtoneGain.connect(ctx.destination);
+    overtone.start(now);
+    overtone.stop(now + 0.27);
+
+    // 柔和低八度深海共鸣
+    const subOsc = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(660, now);
+
+    subGain.gain.setValueAtTime(0.0001, now);
+    subGain.gain.exponentialRampToValueAtTime(0.016, now + 0.015);
+    subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+
+    subOsc.connect(subGain);
+    subGain.connect(ctx.destination);
+    subOsc.start(now);
+    subOsc.stop(now + 0.42);
+
+    // 2. 两次远场回声（精确对齐 210ms / 420ms 第二、三圈声呐波纹，轻微多普勒频移营造空间纵深）
+    const echoes: Array<{ delay: number; freq: number; peak: number; dur: number }> = [
+      { delay: 0.21, freq: 1312, peak: 0.025, dur: 0.48 },
+      { delay: 0.42, freq: 1306, peak: 0.011, dur: 0.38 },
+    ];
+    for (const echo of echoes) {
+      const t0 = now + echo.delay;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(echo.freq, t0);
+
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(echo.peak, t0 + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + echo.dur);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + echo.dur + 0.03);
+    }
   } catch {
     // 静音或环境限制时静默忽略
   }

@@ -87,6 +87,14 @@ function computeSnapIndex(
   return Math.max(0, Math.min(maxIndex, target));
 }
 
+/**
+ * 支持点击与横向拖动切换的液态胶囊页签栏。
+ * 点击/拖动共存不变量：
+ * - 在激活项按下时阈值较敏感（`ACTIVE_DRAG_THRESHOLD_PX = 6`），非激活项按下时阈值更宽（`INACTIVE_DRAG_THRESHOLD_PX = 10`）；
+ * - 仅在确认进入拖拽后才调用 `setPointerCapture`，保证普通点击事件完整穿透至子 `<button>`；
+ * - 松手若仍在轨道内且刚完成拖拽，通过 `suppressClickRef` 吞掉随后派发的合成 `click`（60ms 自动复位）；
+ * - 支持滑动距离阈值/瞬时速度甩切、越界橡皮筋阻尼与方向键/Home/End roving `tabIndex` 键盘导航。
+ */
 export function DraggableTabBar<T extends string>({
   items,
   activeKey,
@@ -157,7 +165,7 @@ export function DraggableTabBar<T extends string>({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || count <= 1) return;
+    if (e.button !== 0 || e.ctrlKey || count <= 1) return;
     const track = trackRef.current;
     if (!track) return;
 
@@ -365,6 +373,7 @@ export function DraggableTabBar<T extends string>({
       onPointerMove={handlePointerMove}
       onPointerUp={(e) => finishDrag(e, false)}
       onPointerCancel={(e) => finishDrag(e, true)}
+      onLostPointerCapture={(e) => finishDrag(e, true)}
       onClickCapture={handleClickCapture}
       onKeyDown={handleKeyDown}
       className={`relative grid w-full select-none rounded-full p-1 ${
