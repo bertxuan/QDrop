@@ -2,6 +2,28 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本（SemVer）](https://semver.org/lang/zh-CN/)。
 
+## [1.0.3] - 2026-12-30
+
+### 新增与体验升级（Added & Changed）
+- **macOS 全量外观与 UI 基线适配（以 Windows 版为基线，Windows 零回归）**：
+  - **主窗口原生圆角与主题联动**：在 macOS 上通过 AppKit 为无边框主窗口启用 `Titled | FullSizeContentView` 原生硬件圆角与柔和投影、隐藏系统三颗交通灯与分割线（声明 `bundle.macOS.minimumSystemVersion: "13.3"`）；切换浅/暗色主题时同步调用 `window.set_theme(...)`，保持窗口边缘高光与原生弹窗外观一致；新增 `RunEvent::Reopen` 支持隐藏后点程序坞（Dock）图标即刻唤起。
+  - **菜单栏模板图标与悬浮舱原生行为**：新增 44×44 `@2x` 镂空抗锯齿 `tray-template.png` 并通过 `.icon_templated(...)` 自动适配 macOS 浅/深/壁纸毛玻璃菜单栏；悬浮舱启用 `CanJoinAllSpaces | FullScreenAuxiliary` 跨桌面/全屏置顶，灵动岛使用 `orderFrontRegardless()` 实现无焦点静默弹出。
+  - **WKWebView 前端视觉与交互细节对齐**：macOS 主壳与全窗拖拽遮罩使用 `rounded-none` 交由系统连续圆角硬件裁切；切换 Apple 原生字体栈（`-apple-system` / `SF Pro` / `PingFang SC` / `SF Mono`），补齐 `-webkit-user-select`、`-webkit-user-drag: none` 与 `overscroll-behavior: none`；全端自动按平台显示 `⌘V` / `⌘C` / `⌥⇧Q · ⌥⇧V`、`在访达中显示`、`顶部菜单栏`，新增 `⌘W`（先清浮层再隐藏）与 `⌘M` 快捷键，图片灯箱双端支持 `Escape` 关闭。
+- **活体星轨雷达全面重构（零暂停 · 多光球追踪 · 高密度 · 矢量声呐）**：
+  - 彻底移除点击暂停机制，重写为单 HiDPI `<canvas>` + 单按需 `rAF` 引擎（静止 0% CPU），支持极速连点多设备并发发射动态追踪光球与命中双环涟漪；
+  - 将原 CSS `scale(7.4)` 声呐圆环迁移至高 DPI Canvas 矢量绘制，根治 macOS WKWebView 放大尺寸失控与锯齿发糊，并新增专属三回声声呐探测音效（`playSonarPing`，与三圈波纹 `0ms / 210ms / 420ms` 精确同步）；
+  - 待甩托盘支持鼠标滚轮横滑 + 触控板横向顺滑滚动 + 按需 `< / >` 翻页箭头、甩送后平滑淡出并按需浮现「复位」按钮，并支持直接拖放到**上方星轨气泡**或**下方任意设备卡片**（含高密度跨页设备）一键甩传；
+  - 高密度防重叠：日常内外轨各 `<= 8` 台保持零额外控件，超过 8 台按每环 8 台自动分页，总在线设备 `> 6` 台列表自动切换紧凑双列网格与按需搜索过滤。
+- **公共内容摘要统一与悬浮舱精简**：抽离 `getItemDisplayLabel(item, maxLen?)`，统一主房间、悬浮舱 3 层轮盘卡组/灵动岛/撤回条与雷达待甩托盘的内容展示（文本/剪贴板展示真实正文首行摘要而非重复「剪贴板投送」）；移除悬浮舱顶栏重复二维码图标，仅保留底栏带文字入口。
+- **实时协作导出后缀下拉框、200ms 极速同步与界面减法**：
+  - 桌面端与手机端 H5 导出命名框右侧新增自绘 `.md` / `.txt` 下拉框，弹窗标题动态联动「导出 Markdown / 导出 TXT」；桌面端新增原生原子落盘命令 `export_collab_file`（彻底规避 macOS WKWebView `<a download>` 静默失效，导出后 Toast 一键定位文件）；
+  - 双端实时协作自动防抖缩短至 `200ms`，移除桌面端冗余的常驻「同步」按钮（异常时按需显示「重试」），未编辑时「最后编辑」完全留空不展示虚假默认时间。
+
+### 性能优化与缺陷修复（Performance & Fixed）
+- **Tab 栏空闲预加载保活与雷达零首击卡顿**：首屏绘完后空闲预加载全部 Tab 分片，采用 `visibility` + `inert` 四层保活避免 `display: none` 切回重置雷达旋转角度；通过 Web Animations API 锁死父星环与反旋子节点动画时间轴，杜绝后连入设备节点歪斜；提前预热 WebAudio 引擎与雷达 Canvas GPU 管线消除首击掉帧。
+- **悬浮舱预加载、贴边上下拖动与透明窗投影零裁切**：将内联 `<style>` 迁入常驻 `index.css` 并在空闲期以最终尺寸预挂载展开面板、先扩尺再触发纯 GPU 弹簧过渡，彻底根治首次点击卡顿与闪一下终态再播动画；收起态把柄与展开态顶栏均支持**严格贴边上下拖动**（左停靠仅沿左缘、右停靠仅沿右缘，自动钳位在工作区内，三态共享并持久化垂直锚点 `shelfYPermille`）；扩大展开态（`368×468`）与灵动岛（`332×112`）透明安全留白并收敛投影消除矩形硬切边；轮盘卡组补齐 `deltaY` 累计阈值 + 冷却防 macOS 触控板一次连翻多张。
+- **顶部轻胶囊合并 Toast 与细节修补**：主窗 Toast 上移至标题栏下方 `top-[54px]` 且相同提示原地合并显示 `×N`，不再遮挡雷达待甩栏和设备卡片；修复开关背景与滑块过渡不同步（渐变层 `opacity` 与滑块位移 `200ms` 同步）、编辑框粘贴空行/缩进被误劫持、WebKit `inline-flex + truncate` 省略号失效与顶栏品牌图标拖拽死区。
+
 ## [1.0.2] - 2026-12-30
 
 ### 优化与新增（Changed & Added）
