@@ -11,6 +11,7 @@ const DEFAULT_HOTKEY_SHELF: &str = "Alt+Shift+Q";
 const DEFAULT_HOTKEY_CLIPBOARD: &str = "Alt+Shift+V";
 pub const EVENT_HOTKEY_TRIGGERED: &str = "qdrop://hotkey-triggered";
 
+/// 标准化热键配置字符串；用户留空时回退至默认快捷键。
 fn normalize_hotkey(raw: &str, default_val: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -80,6 +81,7 @@ pub fn apply_hotkeys(
     Ok(())
 }
 
+/// 回滚热键至切换前的旧组合（单条失败仅记警告，不阻断另一条恢复）。
 fn rollback_hotkeys(app: &AppHandle, engine: QDropEngine, old_shelf_raw: &str, old_clip_raw: &str) {
     let old_shelf = normalize_hotkey(old_shelf_raw, DEFAULT_HOTKEY_SHELF);
     let old_clip = normalize_hotkey(old_clip_raw, DEFAULT_HOTKEY_CLIPBOARD);
@@ -133,6 +135,8 @@ fn register_toggle_shelf(
     }
 }
 
+/// 注册「一键推送剪贴板」全局热键。
+/// 仅响应 `ShortcutState::Pressed`，并在派发异步任务前/后双重检查防重入标记以避免长按连发重复落盘。
 fn register_push_clipboard(
     app: &AppHandle,
     shortcut: Shortcut,

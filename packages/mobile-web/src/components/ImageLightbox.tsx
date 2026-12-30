@@ -236,6 +236,21 @@ const FilmstripThumb = memo(function FilmstripThumb({
   );
 });
 
+/**
+ * 全屏沉浸式图片灯箱（GPU 手势引擎 + 移动浏览器兼容适配）。
+ *
+ * 核心设计要点：
+ * 1. **Portal 全黑沉浸**：挂载到 `document.body` 脱离祖先 stacking context/transform；
+ *    开启期间临时将 `#theme-color-meta`、`html`/`body` 背景设为 `#000000` 并用 `-inset-16` 扩大蒙层，
+ *    消除 iOS 刘海/灵动岛及移动浏览器地址栏伸缩时的露底色断层。
+ * 2. **延迟 `setPointerCapture` 释放原生长按**：`pointerdown` 不立即捕获指针，仅在真实移动 > 8px
+ *    或双指按下时捕获；同时舞台不加 `select-none`、`<img>` 显式保留 `WebkitTouchCallout: 'default'`，
+ *    确保 iOS Safari / Android Chrome 静止长按图片可原生弹出「存储到“照片”」/「保存图片」。
+ * 3. **僵尸指针三重清理**：`STALE_POINTER_MS`（2s）超时清扫、`blur`/`visibilitychange`/`onContextMenu`
+ *    全量释放、`!gestureRef.current` 兜底重置，防止长按弹出系统菜单吞掉 `pointerup` 导致后续单指误变双指捏合。
+ * 4. **Android Chrome `<a download>` 防吞下载**：点击下载当下严禁任何同步 `setState`/DOM 覆写/卸载子节点，
+ *    避免 React 19 同步重渲染中断 Blink 下载管线；统一延迟 350ms 后再更新 `_dl` 纪元与弹 toast。
+ */
 export function ImageLightbox({
   images,
   activeIndex,

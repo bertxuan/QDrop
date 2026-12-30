@@ -74,6 +74,10 @@ function matchesFilter(item: RoomItem, filter: FilterCategory): boolean {
 const GALLERY_PAGE_SIZE = 36;
 const LIST_PAGE_SIZE = 40;
 
+/**
+ * 判断拖拽事件是否来自操作系统外部文件。
+ * 屏蔽页面内自拖拽（`internalDrag === true`，如误拖房间图片），防止桌面端误弹上传遮罩。
+ */
 function hasExternalFileDrag(
   dataTransfer: DataTransfer | null | undefined,
   internalDrag: boolean,
@@ -90,6 +94,7 @@ const DIRECTION_LABELS: Record<TransferDirection, string> = {
   peerReceive: '接收中',
 };
 
+/** 叶子节点独立订阅 `transferStore`，高频进度帧仅重绘本横幅而不波及下方列表卡片。 */
 const ActiveTransfersBanner = memo(function ActiveTransfersBanner() {
   const transfers = useActiveTransfers();
   if (transfers.length === 0) return null;
@@ -232,6 +237,15 @@ interface GalleryThumbProps {
   onDelete: (id: string) => void;
 }
 
+/**
+ * 房间画廊缩略图卡片。
+ *
+ * 图片源选型阈值（由 `resolveListImageSrc` 统一判定）：
+ * - 小房间（总图数 <= 20）：原生位图（jpg/png/webp/gif）<= 12MB 且 <= 25MP 时直出原图，保留锐利观感与长按存原图体验；
+ * - 大房间（总图数 > 20）：收紧至 <= 4MB 且 <= 12MP 以防内存峰值飙升；
+ * - 缺宽高元数据时上限收紧至 3MB；其余格式（如 HEIC/AVIF/SVG 等）回退 `w=720` 高清缩略图。
+ * 加载失败时在 `previewUrl` 与 `thumbnailUrl(720)` 之间单次互切兜底。
+ */
 const GalleryThumb = memo(function GalleryThumb({
   item,
   totalImageCount,
@@ -603,6 +617,10 @@ export function RoomFeed({
     }
   };
 
+  /**
+   * 桌面端批量下载按 `BATCH_DOWNLOAD_INTERVAL_MS`（320ms）节流逐张触发，
+   * 降低浏览器同时拦截多个连续下载提示的概率；组件卸载时通过 `unmountedRef` 立即中止后续排队。
+   */
   const runThrottledBatchDownload = useCallback(
     (targets: RoomItem[]) => {
       if (targets.length === 0) return;

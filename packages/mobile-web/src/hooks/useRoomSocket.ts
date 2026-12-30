@@ -39,6 +39,16 @@ const PONG_TIMEOUT_MS = 15_000;
 const INITIAL_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 15_000;
 
+/**
+ * 房间级 WebSocket 长连接 Hook（含心跳保活、指数退避重连与前后台快照对齐）。
+ *
+ * 关键设计：
+ * 1. 通过 `handlersRef` / `deviceNameRef` 隔离父组件重渲染，避免回调引用变化误断开长连接。
+ * 2. 断线重连采用 `min(15s, 1s * 1.5^attempt) + 0~400ms` 随机抖动指数退避；离线时短路等待 `online` 事件。
+ * 3. 页面切后台（`hidden`）时挂起 pong 超时定时器，避免移动端冻结 JS 后回前台集中误杀健康连接；
+ *    切回前台若已断线立即归零退避重连，若仍连接则主动探活。
+ * 4. 建连成功及调用 `requestSnapshot()` 时通过 `roomSnapshot` 事件做权威状态全量对齐。
+ */
 export function useRoomSocket({ enabled, clientId, deviceName, handlers }: UseRoomSocketOptions) {
   const [status, setStatus] = useState<WsConnectionStatus>('offline');
   const wsRef = useRef<WebSocket | null>(null);
@@ -133,6 +143,7 @@ export function useRoomSocket({ enabled, clientId, deviceName, handlers }: UseRo
       setStatus('reconnecting');
       const attempt = retryAttemptRef.current;
       retryAttemptRef.current += 1;
+      // 指数退避（1s 起步、1.5x 递增、15s 封顶）叠加随机抖动，防止多台设备同时重连产生惊群
       const base = Math.min(MAX_RETRY_MS, INITIAL_RETRY_MS * Math.pow(1.5, attempt));
       const jitter = Math.round(Math.random() * 400);
       reconnectTimerRef.current = window.setTimeout(() => {

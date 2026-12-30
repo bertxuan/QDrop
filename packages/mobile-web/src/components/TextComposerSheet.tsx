@@ -13,6 +13,15 @@ interface TextComposerSheetProps {
   onToast: (level: 'warning' | 'info' | 'error' | 'success', title: string) => void;
 }
 
+/**
+ * 底部滑出「发文字」抽屉组件。
+ *
+ * 兼容与防竞态要点：
+ * - `openSessionRef`（仅随 `open` 切换递增）与 `sendSeqRef` 双重守卫，避免慢请求返回时误清
+ *   已卸载、已关闭重开或用户重新输入的新草稿。
+ * - 支持直接粘贴剪贴板文件/截图转上传，并按只读状态拦截。
+ * - 输入框字号严格 `16px`，防止 iOS Safari 聚焦时自动放大视口。
+ */
 export function TextComposerSheet({
   open,
   sending,
@@ -190,6 +199,7 @@ export function TextComposerSheet({
           onChange={(e) => setContent(e.target.value)}
           onPaste={handleFieldPaste}
           onKeyDown={(e) => {
+            // 校验 !isComposing，避免中文输入法回车确认候选词时误触发发送
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void submitContent();

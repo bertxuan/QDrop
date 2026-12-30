@@ -1,4 +1,8 @@
 //! 局域网 mDNS 设备发现（`_qdrop._tcp.local.`）与节点直传（纯 Rust）。
+//!
+//! 安全与容错边界：
+//! - 严格过滤非私网/非 Tailscale 地址并禁用 HTTP 重定向，防止恶意 mDNS 响应诱发 SSRF；
+//! - 企业网或沙箱环境可能屏蔽 UDP 5353 组播，启动与注册失败均容错降级，绝不阻塞主服务。
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -20,7 +24,8 @@ use crate::{QDropError, CORE_VERSION};
 pub const MDNS_SERVICE_TYPE: &str = "_qdrop._tcp.local.";
 
 /// 判断 mDNS 发现的节点 IP 是否为真实私网 LAN（RFC1918 / ULA `fc00::/7`）或 Tailscale CGNAT（`100.64.0.0/10`）。
-/// 严格过滤公网 IP、loopback（`127.0.0.0/8` / `::1`）、link-local（`169.254.0.0/16` / `fe80::/10`）、未指定与组播地址。
+/// 严格过滤公网 IP、loopback（`127.0.0.0/8` / `::1`）、link-local（`169.254.0.0/16` / `fe80::/10`）、未指定与组播地址，
+/// 防止局域网伪造 mDNS 记录触发针对本机服务、云元数据地址（`169.254.169.254`）或公网目标的 SSRF。
 pub fn is_safe_peer_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -35,6 +40,7 @@ pub fn is_safe_peer_ip(ip: IpAddr) -> bool {
             v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
         }
         IpAddr::V6(v6) => {
+            // 必须先还原 IPv4-mapped IPv6（如 ::ffff:127.0.0.1），防止绕过 IPv4 黑名单校验
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_safe_peer_ip(IpAddr::V4(v4));
             }
@@ -55,6 +61,9 @@ pub type PeerDiscoveredCallback = Arc<dyn Fn(PeerDevice) + Send + Sync>;
 pub type ProgressCallback = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
 
 /// 局域网 mDNS 广播与发现服务（后台容错运行，永不阻塞或拖垮主服务）。
+///
+/// 并发不变量：`peers` 与 `fullname_to_peer_id` 仅做短临界区独立加锁，不在持一方写锁时同步等待另一方，避免死锁。
+/// `fullname_to_peer_id` 用于桥接 `ServiceRemoved`（mDNS 仅回调 `fullname`，不含 TXT `id`）与业务节点 ID。
 #[derive(Clone)]
 pub struct DiscoveryService {
     self_id: String,
@@ -150,6 +159,7 @@ impl DiscoveryService {
                                         .get_property_val_str("id")
                                         .unwrap_or(&fullname)
                                         .to_string();
+                                    // 忽略自身广播，防止局域网节点列表出现回环自发现
                                     if peer_id == my_id {
                                         continue;
                                     }
@@ -174,7 +184,7 @@ impl DiscoveryService {
                                     );
                                     let version = props
                                         .get_property_val_str("version")
-                                        .unwrap_or("1.0.2")
+                                        .unwrap_or("1.0.3")
                                         .to_string();
 
                                     let peer = PeerDevice {
@@ -285,6 +295,8 @@ impl DiscoveryService {
 }
 
 /// 将房间条目转发给局域网其他 QDrop 节点的 `/api/peer/drop`（纯 Rust `reqwest` + rustls）。
+///
+/// 安全边界：强制禁用自动重定向（`Policy::none()`），防止被劫持或恶意对端通过 302 跳转将请求导向内网/本机敏感接口。
 pub async fn send_items_to_peer(
     peer: &PeerDevice,
     items: Vec<(RoomItem, Option<PathBuf>)>,
@@ -403,6 +415,7 @@ pub async fn send_items_to_peer(
                     if let Ok(ref bytes) = chunk {
                         sent_bytes += bytes.len() as u64;
                         let now = now_millis();
+                        // 按 100ms 节流进度广播（完成帧除外），避免大文件分块直传刷爆 WebSocket 与 UI 渲染线程
                         if now - last_emit >= 100 || sent_bytes >= total_bytes {
                             last_emit = now;
                             let elapsed = ((now - started_at).max(1) as f64) / 1000.0;

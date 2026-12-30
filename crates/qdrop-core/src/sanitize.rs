@@ -1,4 +1,9 @@
-//! 文件名清洗、MIME 判定、安全响应头与通用工具。
+//! 文件名清洗、MIME 判定、XSS 主动内容拦截与通用安全工具。
+//!
+//! 安全契约：
+//! - 所有进入磁盘路径或 `Content-Disposition` 的文件名必须先经 [`sanitize_file_name`] 清洗；
+//! - 内联预览严格采用白名单，并前置 [`is_active_dangerous_type`] 阻断 HTML/SVG/XML/JS 同源执行；
+//! - 令牌生成与比较分别使用 OS CSPRNG 与固定长度常量时间 XOR 累积。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +41,7 @@ const RFC5987_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
+/// Windows 保留设备名（主干大小写不敏感匹配：即便带扩展名如 `CON.txt` 也会被系统视为设备节点）。
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -56,7 +62,8 @@ pub fn generate_short_id() -> String {
     generate_token(8)
 }
 
-/// 常量时间字符串比较，避免时序侧信道。
+/// 常量时间字符串比较，避免针对令牌/PIN 内容逐字节短路的时序侧信道。
+/// 注意：长度不等时提前返回，因此仅用于固定长度 CSPRNG 令牌或非保密长度的凭据校验。
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -92,6 +99,7 @@ pub fn parse_cookie_value(cookie_header: &str, target: &str) -> Option<String> {
 /// - 处理 Windows 保留设备名（`CON`、`PRN`、`NUL`、`COM1`...）
 /// - 限制最大长度（保留扩展名）
 pub fn sanitize_file_name(raw: &str) -> String {
+    // 先将 Windows 反斜杠统一为 '/' 再逆序取末段，防御跨平台路径穿越（如 multipart 中的 `..\\..\\evil`）
     let normalized = raw.replace('\\', "/");
     let last_segment = normalized
         .split('/')
@@ -123,6 +131,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
     // 拆分主干与扩展名，处理保留名与超长截断
     let (stem, ext) = split_stem_ext(&cleaned);
     let upper_stem = stem.to_ascii_uppercase();
+    // 保留名前加下划线而非整体替换，既规避 Windows 设备节点陷阱又保留可读性
     let safe_stem = if WINDOWS_RESERVED_NAMES.contains(&upper_stem.as_str()) {
         format!("_{}", stem)
     } else {
@@ -301,6 +310,7 @@ pub fn is_thumbnailable_image(file_name: &str, mime: &str) -> bool {
 }
 
 /// 判断 MIME/扩展名是否可能在浏览器同源上下文执行脚本（XSS 风险）。
+/// 按扩展名与 MIME 双重拦截：即使上传方伪造 `application/octet-stream`，`.svg`/`.html` 等仍会被阻断。
 pub fn is_active_dangerous_type(file_name: &str, mime: &str) -> bool {
     if let Some(ext) = extension_of(file_name) {
         if matches!(
@@ -326,6 +336,7 @@ pub fn is_active_dangerous_type(file_name: &str, mime: &str) -> bool {
 }
 
 /// 判断文件是否支持浏览器安全内联预览。
+/// 采用「危险类型前置黑名单 + 安全格式显式白名单」策略，未知扩展名/MIME 一律退回下载。
 pub fn is_inline_previewable(file_name: &str, mime: &str) -> bool {
     if is_active_dangerous_type(file_name, mime) {
         return false;
@@ -361,6 +372,8 @@ pub fn is_inline_previewable(file_name: &str, mime: &str) -> bool {
 }
 
 /// 构造兼容 iOS Safari 与 RFC 5987 的双 `filename` `Content-Disposition` 头。
+/// - ASCII fallback 剥离引号、反斜杠、分号与控制字符，兼容旧客户端并防响应头注入；
+/// - `filename*=UTF-8''...` 完整保留 Unicode 文件名。
 pub fn build_content_disposition(disposition: &str, file_name: &str) -> String {
     let safe_name = sanitize_file_name(file_name);
     let ascii_fallback: String = safe_name
@@ -469,6 +482,7 @@ pub fn allocate_unique_timestamped_path(dir: &Path, original_name: &str) -> (Str
 }
 
 /// 使用指定时间戳前缀在目标目录中分配不冲突的文件名与完整路径。
+/// 注意：此处的 `exists()` 仅用于预判碰撞减少重试，并发写入防覆盖由 `server::commit_part_file_no_overwrite` 的原子 `hard_link` 兜底。
 pub fn allocate_unique_timestamped_path_with_ts(
     dir: &Path,
     ts: &str,

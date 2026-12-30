@@ -152,6 +152,7 @@ pub fn build_router(engine: QDropEngine) -> Router {
 
 async fn add_security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
+    // 全局禁止 Referer，防止包含 `?t=` 访问令牌的页面 URL 在外链跳转时泄漏凭据
     resp.headers_mut()
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("no-referrer"));
@@ -281,6 +282,11 @@ fn extract_token_cookie(headers: &HeaderMap) -> Option<String> {
 }
 
 /// 校验 Token（优先级：Query `?t=` → Header → Cookie）与 PIN 会话状态。
+///
+/// 设计意图：
+/// - 允许桌面宿主机 `host_pin_session` 无条件绕过 PIN 锁，避免房主被自身策略锁在外面；
+/// - 仅当本次请求是通过 `?t=` Query 参数认证成功时才回写 `HttpOnly; SameSite=Lax` Cookie，
+///   使扫码首访后浏览器后续发起的 `<img>`/`<video>`/下载直链无需再拼接明文 `?t=`。
 fn check_auth(
     engine: &QDropEngine,
     headers: &HeaderMap,
@@ -803,6 +809,7 @@ async fn read_bounded_field_text(
 
 /// 原子提交 `.part` 文件至目标目录，使用 `hard_link` 防并发同名覆盖，
 /// 在不支持硬链接的文件系统上回退至碰撞检测 `rename`。
+/// 原因：常规 `rename` 在 POSIX/Windows 上可能静默覆盖同名已存在文件，而 `hard_link` 在目标存在时原子返回 `AlreadyExists`。
 async fn commit_part_file_no_overwrite(
     part_path: &std::path::Path,
     target_dir: &std::path::Path,
@@ -839,6 +846,7 @@ async fn commit_part_file_no_overwrite(
 }
 
 /// 将已落盘文件迁移到托管区 `data_dir/files`（用于 `singleUse` 在文件字段先于标志位到达时确保可真删除）。
+/// 原因：multipart 字段顺序不可控；仅位于托管区内的文件才会被 `engine::cleanup_managed_file` 在自毁时真删磁盘文件。
 async fn move_file_to_managed_dir(
     src_path: &std::path::Path,
     managed_dir: &std::path::Path,
@@ -1408,6 +1416,7 @@ async fn api_get_file(
         !dangerous && is_inline_previewable(&file_meta.file_name, &file_meta.mime_type);
 
     // 仅白名单且非危险类型允许 inline；?view=1 对非白名单同样强制 attachment + sandbox CSP 防同源 XSS
+    // （避免攻击者上传 .html/.svg 后诱导用户点击预览链接在 QDrop 同源下执行脚本窃取 Cookie/令牌）。
     let (disposition, add_sandbox_csp) = if !force_download && previewable {
         ("inline", false)
     } else {
@@ -1420,7 +1429,9 @@ async fn api_get_file(
         _ => format!("\"{}-{}-{}\"", item.id, total_len, mtime_ms),
     };
 
-    // 检查 HTTP Range 请求头与非阅后即焚、非强制下载全量请求的 If-None-Match (304)
+    // 检查 HTTP Range 请求头与非阅后即焚、非强制下载全量请求的 If-None-Match (304)：
+    // - 阅后即焚（single_use）禁用缓存且不发 ETag，避免从缓存重放已销毁文件；
+    // - 强制下载（?download=1）跳过 304，避免浏览器/WebView 命中缓存后吞掉用户主动触发的保存动作。
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     if !item.single_use
         && !force_download
@@ -1486,11 +1497,13 @@ async fn api_get_file(
         }
     }
 
-    // 仅在非 HEAD、完整交付（非 ?view=1 预览、非局部 Range 探测）时计数 / 原子认领并触发 singleUse 自毁
+    // 仅在非 HEAD、完整交付（非 ?view=1 预览、非局部 Range 探测）时计数 / 原子认领并触发 singleUse 自毁；
+    // 若在此之前返回 409/416 或客户端仅为 iOS Safari 的首字节/末字节探测 Range，均不得误烧条目。
     let should_count =
         !is_head && is_complete_delivery && !want_view && (force_download || status == StatusCode::OK);
     let should_self_destruct = should_count && item.single_use;
 
+    // 必须原子认领后才能开始返回响应体，防止两个并发 GET 请求同时读到 single_use == true 并双双完成下载
     if should_self_destruct && !engine.claim_single_use_delivery(&id) {
         return api_error(
             StatusCode::CONFLICT,
@@ -1543,7 +1556,7 @@ async fn api_get_file(
         // 阅后即焚一律禁缓存且绝不下发 ETag
         rh.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     } else if force_download {
-        // 强制下载发 no-store 且跳过 304，但保留 ETag 兼容大文件 If-Range 续传
+        // 强制下载发 no-store 且跳过 304，但仍保留 ETag 以兼容下载器针对大文件的 If-Range 断点续传校验
         rh.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         if let Ok(hv) = HeaderValue::from_str(&etag) {
             rh.insert(header::ETAG, hv);
@@ -1639,7 +1652,7 @@ fn compute_thumb_target_size(orig_w: u32, orig_h: u32, target_width: u32) -> (u3
     (tw, th)
 }
 
-/// 将任意色彩空间图像转换为 Rgb8；带透明通道时与白底做 alpha-blend，避免黑底或编码失败。
+/// 将任意色彩空间图像转换为 Rgb8；带透明通道时与白底做 alpha-blend，避免 JPEG 无透明通道导致黑底或编码失败。
 fn flatten_to_rgb8(img: image::DynamicImage) -> image::RgbImage {
     if !img.color().has_alpha() {
         return img.into_rgb8();
@@ -1897,6 +1910,7 @@ async fn generate_thumb_with_singleflight(
                                 format!("识别图片格式失败: {}", e),
                             )
                         })?;
+                    // 解码前强制施加尺寸与分配内存上限，防御恶意构造的超小体积高分辨率解压炸弹（zip/image bomb）
                     let mut limits = image::Limits::default();
                     limits.max_image_width = Some(MAX_THUMB_DIMENSION);
                     limits.max_image_height = Some(MAX_THUMB_DIMENSION);
@@ -2038,6 +2052,7 @@ async fn api_bundle_zip(
         );
     }
 
+    // 基于内存双工管道实现零落盘且带背压的流式 ZIP 打包：下游读取变慢时自动反压读取源盘，内存占用恒定
     let (writer, reader) = tokio::io::duplex(STREAM_BUF_SIZE);
     tokio::spawn(async move {
         if let Err(err) = stream_zip_to_writer(writer, entries).await {
@@ -2505,6 +2520,13 @@ async fn api_ws(
     attach_token_cookie(resp, auth.set_token_cookie)
 }
 
+/// WebSocket 实时双向通道主循环。
+///
+/// 运行时核心不变量：
+/// - 注册时获取单调 `conn_id`，退出时仅匹配 `conn_id` 才注销客户端，防止快速重连时旧连接误踢新连接；
+/// - 监听 `auth_epoch` 变更与业务指令前实时复检凭据，确保令牌轮换/PIN 收紧后立即踢出已失权连接；
+/// - 25s 心跳 Ping + 75s 空闲超时，及时回收移动端切后台产生的半开僵尸连接；
+/// - 广播通道出现 `Lagged` 时补发完整脱敏 `RoomSnapshot`，保证慢客户端状态自愈而不静默丢事件。
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_connection(
     engine: QDropEngine,

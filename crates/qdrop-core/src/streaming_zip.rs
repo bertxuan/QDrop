@@ -1,9 +1,10 @@
 //! 纯 Rust 异步流式 ZIP32/ZIP64 打包器（Store 模式 + Data Descriptor）。
 //!
-//! 特点：
-//! - 绝不在磁盘生成整包临时文件
-//! - 绝不将整文件读入内存（256 KB 复用缓冲分块流式读取并实时计算 CRC-32）
-//! - 完整支持 UTF-8 文件名（flag bit 11）与 ZIP64 大文件/大归档
+//! 设计取舍与特点：
+//! - 采用 Store（无压缩，method 0）：局域网高带宽下 CPU 压缩易成瓶颈，且媒体/安装包多已压缩，可跑满传输速率；
+//! - 绝不在磁盘生成整包临时文件，也不将整文件读入内存（256 KB 复用缓冲单遍流式读取并实时计算 CRC-32）；
+//! - 配合 Data Descriptor（bit 3）将实际 CRC/长度后置，避免写 Local File Header 前二次扫描文件；
+//! - 完整支持 UTF-8 文件名（bit 11）与 ZIP64 大文件/大归档（EOCD64 + Locator）。
 
 #[cfg(test)]
 use std::path::Path;
@@ -20,9 +21,10 @@ const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
 const ZIP64_EOCD_LOCATOR_SIG: u32 = 0x0706_4b50;
 const ZIP64_EXTRA_ID: u16 = 0x0001;
 
-/// General purpose bit flag: bit 3 (data descriptor) | bit 11 (UTF-8 filename).
+/// General purpose bit flag: bit 3 (data descriptor，允许流式写入完数据后再回填 CRC/size) | bit 11 (UTF-8 filename)。
 const GP_FLAGS: u16 = (1 << 3) | (1 << 11);
-/// 距离 u32::MAX 的安全余量：接近或超过 4GB 的条目提前启用 ZIP64，防止流式读取期间跨界错位。
+/// 距离 u32::MAX 的 64 MB 安全余量：由于流式写出 LFH 后无法再变更字段宽度，
+/// 接近或超过 4 GB 的条目提前启用 ZIP64，防止流式读取期间跨界导致 Data Descriptor 错位。
 const ZIP64_ENTRY_THRESHOLD: u64 = (u32::MAX as u64).saturating_sub(64 * 1024 * 1024);
 
 /// 一个待打包的流式条目。
@@ -129,7 +131,8 @@ pub async fn stream_zip_to_writer<W: AsyncWrite + Unpin>(
         let crc = hasher.finalize();
         offset += written;
 
-        // 写 Data Descriptor：严格与 LFH 的 entry_is_zip64 一致
+        // 写 Data Descriptor：宽度必须严格与 LFH 的 entry_is_zip64 一致（ZIP64 为 24B，ZIP32 为 16B），
+        // 否则解压端按 bit 3 解析时会出现字节边界错位。
         let dd_is_zip64 = entry_is_zip64;
         if dd_is_zip64 {
             let mut dd = Vec::with_capacity(24);
@@ -220,6 +223,8 @@ pub async fn stream_zip_to_writer<W: AsyncWrite + Unpin>(
     }
 
     let entry_count = cd_records.len() as u64;
+    // 任一维度达到 ZIP32 上限（条目数 >= 65535、CD 大小 >= 4GB、CD 起始偏移 >= 4GB）时，
+    // 必须按 ZIP64 规范依次写入 EOCD64 -> ZIP64 EOCD Locator -> 钳位后的兼容 EOCD32。
     let need_zip64_eocd = entry_count >= u16::MAX as u64
         || cd_size >= u32::MAX as u64
         || cd_start >= u32::MAX as u64;

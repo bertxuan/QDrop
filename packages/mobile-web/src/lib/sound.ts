@@ -15,6 +15,7 @@ interface NavigatorWithAudioSession extends Navigator {
 
 const FALLBACK_SAMPLE_RATE = 22050;
 const FALLBACK_DURATION_SEC = 0.038;
+/** 兜底 WAV `<audio>` 池大小：双实例轮换播放，避免连续快速越格时后一次 seek 截断前一次尾音。 */
 const FALLBACK_POOL_SIZE = 2;
 
 let sharedCtx: AudioContext | null = null;
@@ -50,6 +51,7 @@ function ensureAudioSessionPlayback(): void {
 
 function encodeBytesToBase64(bytes: Uint8Array): string {
   let binary = '';
+  // 分块 32KB 转字符，防止大数组展开传入 String.fromCharCode.apply 触发 JS 引擎参数栈溢出
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const chunk = bytes.subarray(i, i + chunkSize);
@@ -147,6 +149,7 @@ function initFallbackAudio(): HTMLAudioElement[] | null {
       const el = new Audio(fallbackDataUri);
       el.preload = 'auto';
       el.volume = 0.85;
+      // 显式声明内联播放，防止部分 iOS / 内置 WebView 将短提示音当作全屏媒体接管或打断外部音频
       el.setAttribute('playsinline', '');
       el.setAttribute('webkit-playsinline', '');
       const inlineEl = el as HTMLAudioElement & { playsInline?: boolean };
@@ -211,6 +214,7 @@ function ensureContext(): AudioContext | null {
   }
 }
 
+/** 向硬件音频管线投递 1 个采样点的静音 buffer，用于在用户手势同步帧内真正解锁 iOS Safari Web Audio 时钟。 */
 function playSilentKick(ctx: AudioContext): void {
   try {
     const buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);

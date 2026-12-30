@@ -1,6 +1,16 @@
 import type { ThemePreference } from '@qdrop/shared-types';
 import { detectDefaultDeviceName } from './format';
 
+/**
+ * 浏览器本地存储访问层。
+ *
+ * 作用域划分原则：
+ * - `sessionStorage`（标签页级隔离）：访问口令 `token`、PIN 会话、`clientId`、内置浏览器横幅关闭态，
+ *   避免多标签页互相覆盖会话或把临时授权长期残留到磁盘。
+ * - `localStorage`（跨会话偏好）：设备显示名、主题与音效开关。
+ *
+ * 所有读写均包裹 `try/catch`，兼容 iOS Safari 无痕模式与受限 WebView 禁存/配额异常。
+ */
 const KEYS = {
   TOKEN: 'qdrop_token',
   PIN_SESSION: 'qdrop_pin_session',
@@ -23,6 +33,7 @@ function randomId(prefix: string): string {
   return `${prefix}_${part}`;
 }
 
+/** 从当前页 URL `?t=` 或 `?token=` 提取访问口令并写入 `sessionStorage`，若缺省则回退读取已存会话。 */
 export function extractAndPersistUrlToken(): string | null {
   try {
     const params = new URLSearchParams(window.location.search);

@@ -1,3 +1,8 @@
+/**
+ * 传输进度外部状态源（基于 `useSyncExternalStore`）。
+ * 将后端每 80ms 推送的高频进度事件与主窗口/悬浮舱/雷达组件树彻底隔离，
+ * 只有订阅传输切片的叶子组件会重绘；内容未变化时通过 `sameTransferList` 跳过通知。
+ */
 import { useSyncExternalStore } from 'react';
 import type { TransferProgressEvent } from '@qdrop/shared-types';
 
@@ -37,6 +42,7 @@ function sameTransferItem(
   );
 }
 
+/** 深度比较传输任务列表，避免相同进度快照触发多余渲染。 */
 function sameTransferList(
   a: TransferProgressEvent[],
   b: TransferProgressEvent[],

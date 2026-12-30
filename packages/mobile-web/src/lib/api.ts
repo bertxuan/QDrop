@@ -10,6 +10,7 @@ import type {
 } from '@qdrop/shared-types';
 import { getStoredPinSession, getStoredToken } from './storage';
 
+/** HTTP 请求标准异常，保留状态码、服务端业务错误码与原始响应体。 */
 export class ApiRequestError extends Error {
   readonly status: number;
   readonly code: string;
@@ -24,6 +25,7 @@ export class ApiRequestError extends Error {
   }
 }
 
+/** 协同文档 409 乐观锁冲突异常，携带服务端最新文档快照供 UI 提示合并或覆盖。 */
 export class CollabConflictError extends ApiRequestError {
   readonly latest: CollabDocState;
 
@@ -34,6 +36,11 @@ export class CollabConflictError extends ApiRequestError {
   }
 }
 
+/**
+ * 为 fetch / XHR 请求注入双层鉴权请求头：
+ * - `X-QDrop-Token`：房间访问口令（防局域网盲扫）
+ * - `X-QDrop-Pin-Session`：PIN 解锁后签发的会话令牌
+ */
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = {};
   if (extra) {
@@ -50,6 +57,10 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
   return headers;
 }
 
+/**
+ * 为无法附带自定义请求头的原生标签/握手资源（`<img>`、`<a download>`、ZIP 下载）
+ * 补齐 `t` 与 `pin_session` 查询参数，并保留原有参数。
+ */
 export function appendAuthQuery(rawUrl: string, extraParams?: Record<string, string>): string {
   const token = getStoredToken();
   const pinSession = getStoredPinSession();
@@ -70,6 +81,11 @@ export function appendAuthQuery(rawUrl: string, extraParams?: Record<string, str
 
 let downloadSeq = 0;
 
+/**
+ * 构造附件下载 URL（带 `download=1` 触发 `Content-Disposition: attachment`）。
+ * 当 `options.fresh` 为 `true` 时追加全局单调递增的 `_dl=<timestamp>_<seq>` 防缓存参数，
+ * 避免移动浏览器（尤其 Android Chrome / Safari）命中旧缓存、静默忽略重复下载或误复用旧响应。
+ */
 export function getDownloadUrl(item: RoomItem, options?: { fresh?: boolean }): string {
   const base = item.fileMeta?.downloadUrl || `/files/${encodeURIComponent(item.id)}`;
   const params: Record<string, string> = { download: '1' };
@@ -80,11 +96,13 @@ export function getDownloadUrl(item: RoomItem, options?: { fresh?: boolean }): s
   return appendAuthQuery(base, params);
 }
 
+/** 构造内联原图预览 URL（`view=1`）。 */
 export function getPreviewUrl(item: RoomItem): string {
   const base = item.fileMeta?.previewUrl || item.fileMeta?.downloadUrl || `/files/${encodeURIComponent(item.id)}`;
   return appendAuthQuery(base, { view: '1' });
 }
 
+/** 构造按目标宽度缩放的缩略图 URL（`w=<width>`）。 */
 export function getThumbnailUrl(item: RoomItem, width: number = 360): string {
   const base = item.fileMeta?.thumbnailUrl || `/thumbs/${encodeURIComponent(item.id)}`;
   return appendAuthQuery(base, { w: String(width) });
@@ -98,6 +116,7 @@ export function getBundleZipUrl(ids?: string[]): string {
   return appendAuthQuery('/api/bundle.zip', extra);
 }
 
+/** 构造 WebSocket 握手 URL，按页面协议自动切换 `ws:`/`wss:` 并通过 query 传递鉴权与设备身份。 */
 export function getWsUrl(clientId: string, deviceName: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = new URL(`${protocol}//${window.location.host}/ws`);
@@ -202,6 +221,11 @@ function extractCollabDoc(data: unknown): CollabDocState | null {
   return null;
 }
 
+/**
+ * 乐观并发提交协同文档。
+ * 遇到 HTTP 409 时优先从响应体（顶层 / `latest` / `doc`）提取权威文档；
+ * 若响应未内嵌文档，则补发一次 `GET /api/collab` 兜底对齐，并抛出 `CollabConflictError`。
+ */
 export async function updateCollabDoc(payload: CollabUpdateRequest): Promise<CollabDocState> {
   const res = await fetch('/api/collab', {
     method: 'PUT',
@@ -238,6 +262,10 @@ export interface XhrUploadHandle {
   abort: () => void;
 }
 
+/**
+ * 使用 XMLHttpRequest 执行单文件 multipart 上传（fetch 目前无法稳定获取请求体上行进度）。
+ * 速度采用 EMA 指数滑动平均（旧 65% + 瞬时 35%）抑制局域网抖动导致的 ETA 跳变。
+ */
 export function uploadFileWithXhr(
   file: File,
   clientId: string,

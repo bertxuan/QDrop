@@ -30,6 +30,7 @@ pub fn is_busy_error(err: &str) -> bool {
     err == CLIPBOARD_BUSY_ERR
 }
 
+/// 剪贴板推送任务防重入 RAII 守卫，确保任意提前返回或 panic 都会复位 `CLIPBOARD_PUSH_IN_FLIGHT`。
 struct ClipboardPushGuard;
 
 impl Drop for ClipboardPushGuard {
@@ -38,6 +39,7 @@ impl Drop for ClipboardPushGuard {
     }
 }
 
+/// 剪贴板临时 PNG 文件 RAII 守卫：在原子 `rename` 成功前出错退出时自动清理 `.part` 文件。
 struct TempFileGuard {
     path: PathBuf,
     armed: bool,
@@ -90,6 +92,7 @@ pub async fn read_clipboard_and_push(engine: &QDropEngine) -> Result<RoomItem, S
     .map_err(|e| format!("剪贴板任务执行失败: {}", e))?
 }
 
+/// 同步读取系统剪贴板并按优先级投送：`CF_HDROP` 本地文件（仅 Windows）→ 非空文本 → RGBA 截图原子落盘 PNG。
 fn read_clipboard_and_push_sync(engine: &QDropEngine) -> Result<RoomItem, String> {
     // 0. Windows 资源管理器 Ctrl+C 复制的本地文件（CF_HDROP）优先直接推送
     #[cfg(target_os = "windows")]
@@ -156,6 +159,7 @@ fn read_clipboard_and_push_sync(engine: &QDropEngine) -> Result<RoomItem, String
     Err("剪贴板中没有可用的文件、文本或图片内容".to_string())
 }
 
+/// 生成同目录唯一临时截图文件名（`.qdrop-clip-{pid}-{nanos}-{seq}.part`），与正式下载文件隔离。
 fn next_clip_temp_name() -> String {
     let seq = CLIP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -202,6 +206,8 @@ fn save_rgba_png_atomic(target_dir: &Path, rgba: &RgbaImage) -> Result<PathBuf, 
     Ok(file_path)
 }
 
+/// 通过 Win32 `CF_HDROP` 读取资源管理器 Ctrl+C 复制的本地文件路径列表。
+/// 剪贴板被其他进程瞬时占锁时最多重试 3 次（间隔 25ms），并用 RAII `ClipboardGuard` 确保必调 `CloseClipboard`。
 #[cfg(target_os = "windows")]
 fn read_clipboard_files_win() -> Option<Vec<PathBuf>> {
     const CF_HDROP: u32 = 15;
@@ -284,6 +290,7 @@ fn read_clipboard_files_win() -> Option<Vec<PathBuf>> {
     }
 }
 
+/// 解析剪贴板截图落盘目录；若用户配置的接收目录不可写或创建失败，则安全回退到系统临时目录 `QDropClips`。
 fn resolve_clip_dir(engine: &QDropEngine) -> PathBuf {
     let dir = engine.resolve_download_dir();
     if std::fs::create_dir_all(&dir).is_ok() {
