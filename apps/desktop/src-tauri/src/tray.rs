@@ -17,6 +17,10 @@ const MENU_PUSH_CLIPBOARD: &str = "push_clipboard";
 const MENU_OPEN_DOWNLOADS: &str = "open_downloads";
 const MENU_QUIT: &str = "quit";
 
+/// 初始化系统托盘 / macOS 顶部菜单栏图标与上下文菜单。
+/// - 禁用左键弹菜单（`show_menu_on_left_click(false)`），左键单击直接唤起主窗口；
+/// - macOS 使用单色模板图标（`icon_templated`）以自动适配浅色/深色菜单栏，解码失败时回退应用默认图标；
+/// - 剪贴板推送菜单项通过异步任务执行并广播 `EVENT_HOTKEY_TRIGGERED`，与热键链路保持一致反馈。
 pub fn setup_tray(app: &AppHandle, engine: QDropEngine) -> Result<(), String> {
     let show_main = MenuItem::with_id(app, MENU_SHOW_MAIN, "打开主窗口", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {}", e))?;
@@ -60,8 +64,29 @@ pub fn setup_tray(app: &AppHandle, engine: QDropEngine) -> Result<(), String> {
         .tooltip("QDrop · 局域网极速快传")
         .show_menu_on_left_click(false);
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    #[cfg(target_os = "macos")]
+    {
+        const TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
+        match image::load_from_memory_with_format(TRAY_TEMPLATE_PNG, image::ImageFormat::Png) {
+            Ok(decoded) => {
+                let rgba = decoded.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let tray_icon = tauri::image::Image::new_owned(rgba.into_raw(), w, h);
+                builder = builder.icon_templated(tray_icon);
+            }
+            Err(err) => {
+                tracing::warn!("解码 macOS 菜单栏模板图标失败，回退默认图标: {}", err);
+                if let Some(icon) = app.default_window_icon() {
+                    builder = builder.icon(icon.clone());
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
     }
 
     let engine_for_menu = engine.clone();

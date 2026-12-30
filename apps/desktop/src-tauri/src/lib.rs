@@ -85,8 +85,12 @@ pub fn run() {
             // 订阅 CoreEvent 转发至全部窗口（main + shelf）
             spawn_event_bridge(handle.clone(), engine.clone());
 
-            // 在 Windows 11 上为主窗口应用 DWM 原生圆角（Win10/其他平台静默忽略）
+            // 在 Windows 11 与 macOS 上为主窗口应用原生硬件圆角、投影与无干扰标题栏（其他平台静默忽略）
             window_mgr::apply_main_window_corners(&handle);
+            // 在 macOS 上为悬浮舱启用跨桌面 Space / 全屏辅助层显示并显式关闭系统矩形阴影
+            window_mgr::apply_shelf_window_macos_style(&handle);
+            // 同步原生窗口外观主题（macOS 边缘高光/投影/原生菜单、Windows 系统菜单等）
+            window_mgr::apply_window_theme(&handle, engine.settings().theme);
 
             // 异步启动真实 HTTP/WS + mDNS 服务，不阻塞首帧窗口呈现
             let engine_for_server = engine.clone();
@@ -96,8 +100,10 @@ pub fn run() {
                 }
             });
 
-            // 预定位悬浮胶囊窗口到配置边缘垂直居中（保持隐藏，等待快捷键/托盘/按钮唤起）
-            let dock_left = engine.settings().shelf_edge == "left";
+            // 预定位悬浮胶囊窗口到配置边缘与持久化垂直位置（保持隐藏，等待快捷键/托盘/按钮唤起）
+            let initial_settings = engine.settings();
+            window_mgr::init_shelf_y_permille(initial_settings.shelf_y_permille);
+            let dock_left = initial_settings.shelf_edge == "left";
             if let Err(err) = window_mgr::position_shelf_window(&handle, false, dock_left) {
                 tracing::warn!("预定位悬浮胶囊窗口失败: {}", err);
             }
@@ -142,20 +148,29 @@ pub fn run() {
             commands::toggle_shelf,
             commands::set_shelf_expanded,
             commands::set_shelf_mode,
+            commands::begin_shelf_y_drag,
+            commands::drag_shelf_y,
+            commands::end_shelf_y_drag,
             commands::show_main_window,
             commands::list_peers,
             commands::send_to_peer,
             commands::send_pulse_wave,
             commands::export_room_zip,
+            commands::export_collab_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building QDrop desktop application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
             if let Some(engine) = app_handle.try_state::<QDropEngine>() {
                 engine.shutdown();
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            let _ = window_mgr::show_main_window(app_handle);
+        }
+        _ => {}
     });
 }

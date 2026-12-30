@@ -14,6 +14,7 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use crate::{clipboard, hotkeys, window_mgr};
 
+/// 将对话框返回的 `FilePath` 统一转为本地路径字符串；`Url` 变体优先按 `file://` 解码为真实路径。
 fn file_path_to_string(fp: FilePath) -> String {
     match fp {
         FilePath::Path(p) => p.to_string_lossy().to_string(),
@@ -30,7 +31,7 @@ pub fn get_app_state(engine: State<'_, QDropEngine>) -> Result<AppStateSnapshot,
     Ok(engine.snapshot())
 }
 
-// 2. add_local_files
+/// 2. 批量添加本地文件/目录到当前房间（投递到 `spawn_blocking` 避免阻塞 Tauri 异步运行时）。
 #[tauri::command]
 pub async fn add_local_files(
     engine: State<'_, QDropEngine>,
@@ -105,7 +106,7 @@ pub fn switch_network(
         .map_err(|e| e.to_string())
 }
 
-// 8. update_settings
+/// 8. 更新应用偏好设置；若热键变更则先原子切换并在持久化失败时回滚旧热键，随后同步悬浮窗停靠边与原生窗口主题。
 #[tauri::command]
 pub fn update_settings(
     app: AppHandle,
@@ -142,17 +143,25 @@ pub fn update_settings(
         }
     };
 
-    if prev.shelf_edge != updated.shelf_edge {
+    if prev.shelf_y_permille != updated.shelf_y_permille {
+        window_mgr::init_shelf_y_permille(updated.shelf_y_permille);
+    }
+
+    if prev.shelf_edge != updated.shelf_edge || prev.shelf_y_permille != updated.shelf_y_permille {
         let dock_left = updated.shelf_edge == "left";
         if let Err(err) = window_mgr::reposition_shelf_for_edge(&app, dock_left) {
-            tracing::warn!("切换悬浮胶囊停靠边失败: {}", err);
+            tracing::warn!("重定位悬浮胶囊失败: {}", err);
         }
+    }
+
+    if prev.theme != updated.theme {
+        window_mgr::apply_window_theme(&app, updated.theme);
     }
 
     Ok(updated)
 }
 
-// 8b. update_collab（桌面宿主机直连内核，绕过 HTTP PIN / 只读限制）
+/// 8b. 桌面宿主机直连内核更新协同文档（绕过面向远端 H5 的 HTTP PIN / 只读限制）。
 #[tauri::command]
 pub fn update_collab(
     engine: State<'_, QDropEngine>,
@@ -267,7 +276,7 @@ pub fn open_file(path: String) -> Result<(), String> {
     open_path_with_shell(std::path::Path::new(&path))
 }
 
-// 14. reveal_in_explorer
+/// 14. 在系统文件管理器中定位并选中目标文件（Windows 优先 STA COM `SHOpenFolderAndSelectItems` 复用已有窗口，失败回退 `explorer.exe`；macOS 使用 `open -R`）。
 #[tauri::command]
 pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -291,13 +300,11 @@ pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
 
         #[cfg(target_os = "macos")]
         {
-            let mut cmd = Command::new("open");
-            if target.is_file() {
-                cmd.arg("-R");
-            }
-            cmd.arg(&path)
+            Command::new("open")
+                .arg("-R")
+                .arg(&path)
                 .spawn()
-                .map_err(|e| format!("调用 Finder 失败: {}", e))?;
+                .map_err(|e| format!("调用访达失败: {}", e))?;
             return Ok(());
         }
 
@@ -316,7 +323,7 @@ pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
         }
     })
     .await
-    .map_err(|e| format!("打开所在文件夹任务失败: {}", e))?
+    .map_err(|e| format!("定位文件任务失败: {}", e))?
 }
 
 #[cfg(target_os = "windows")]
@@ -547,6 +554,28 @@ pub fn set_shelf_mode(
     window_mgr::set_shelf_mode(&app, engine.inner(), &mode, temporary_peek.unwrap_or(false))
 }
 
+// 18c. begin_shelf_y_drag（记录悬浮胶囊贴边垂直拖拽起点）
+#[tauri::command]
+pub fn begin_shelf_y_drag(app: AppHandle) -> Result<(), String> {
+    window_mgr::begin_shelf_y_drag(&app)
+}
+
+// 18d. drag_shelf_y（锁定左右停靠边，仅沿屏幕左/右缘上下拖动悬浮胶囊）
+#[tauri::command]
+pub fn drag_shelf_y(
+    app: AppHandle,
+    engine: State<'_, QDropEngine>,
+    delta_y: f64,
+) -> Result<(), String> {
+    window_mgr::drag_shelf_y(&app, engine.inner(), delta_y)
+}
+
+// 18e. end_shelf_y_drag（结束贴边垂直拖拽并持久化悬浮胶囊垂直锚点千分比）
+#[tauri::command]
+pub fn end_shelf_y_drag(engine: State<'_, QDropEngine>) -> Result<u16, String> {
+    window_mgr::end_shelf_y_drag(engine.inner())
+}
+
 // 19. show_main_window
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) -> Result<(), String> {
@@ -594,4 +623,293 @@ pub async fn export_room_zip(
         .export_room_zip(item_ids)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// 导出协作文档结果。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportCollabResult {
+    pub file_name: String,
+    pub local_path: String,
+    pub size_bytes: u64,
+}
+
+/// 原子导出临时文件递增序号（结合 PID 与纳秒时间戳避免并发导出碰撞）。
+static EXPORT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 临时导出文件 RAII 清理守卫：离开作用域时自动删除 `.part` 临时文件。
+struct ExportTempGuard {
+    path: PathBuf,
+}
+
+impl ExportTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for ExportTempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Windows 保留设备名（主干大小写不敏感匹配：即便带扩展名如 `CON.md` 也会被系统视为设备节点）。
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// 校验协作文档导出文件名：禁止路径分隔符、`..`、Windows 非法字符与保留设备名、控制字符及尾随句点/空格，
+/// 限制长度 <= 80，且仅放行 `.md` / `.txt` 双后缀。
+fn validate_collab_export_name(raw: &str) -> Result<(String, String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("文件名不能为空".to_string());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("文件名长度不能超过 80 个字符".to_string());
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err("文件名包含非法路径、保留字符或控制字符".to_string());
+    }
+    if raw.ends_with('.') || raw.ends_with(' ') || trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err("文件名不能以句点或空格结尾".to_string());
+    }
+    let (stem, ext) = trimmed
+        .rsplit_once('.')
+        .ok_or_else(|| "仅支持导出 .md 或 .txt 文件".to_string())?;
+    if stem.trim().is_empty() {
+        return Err("文件名主体不能为空".to_string());
+    }
+    if stem.ends_with('.') || stem.ends_with(' ') {
+        return Err("文件名主体不能以句点或空格结尾".to_string());
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    if ext_lower != "md" && ext_lower != "txt" {
+        return Err("仅支持导出 .md 或 .txt 文件".to_string());
+    }
+    let stem_upper = stem.to_ascii_uppercase();
+    let first_segment_upper = stem_upper.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_RESERVED_NAMES.contains(&stem_upper.as_str())
+        || WINDOWS_RESERVED_NAMES.contains(&first_segment_upper)
+    {
+        return Err("文件名不能使用系统保留设备名".to_string());
+    }
+    Ok((trimmed.to_string(), stem.to_string(), ext.to_string()))
+}
+
+/// 将已刷盘的导出临时文件原子提交至目标目录：
+/// 优先使用 `hard_link` 防并发同名覆盖（命中 `AlreadyExists` 则依次递增 `1..=999`）；
+/// 仅在文件系统不支持硬链接（如 FAT32/exFAT 返回 `Unsupported` 或跨设备/权限降级）时，
+/// 改用 `OpenOptions::new().write(true).create_new(true)`（`O_CREAT | O_EXCL` / `CREATE_NEW`）原子创建并拷贝内容，
+/// 刷盘后返回，原临时文件统一由 `ExportTempGuard` 删除。
+/// 返回 `(final_name, final_path)`。
+fn commit_export_file_no_overwrite(
+    temp_path: &std::path::Path,
+    target_dir: &std::path::Path,
+    clean_name: &str,
+    stem: &str,
+    ext: &str,
+) -> Result<(String, PathBuf), String> {
+    use std::io::Write;
+
+    let candidates = std::iter::once(clean_name.to_string())
+        .chain((1..=999).map(|idx| format!("{} ({}).{}", stem, idx, ext)));
+    let mut hard_link_unavailable = false;
+
+    for candidate_name in candidates {
+        let candidate_path = target_dir.join(&candidate_name);
+        if !hard_link_unavailable {
+            match std::fs::hard_link(temp_path, &candidate_path) {
+                Ok(()) => return Ok((candidate_name, candidate_path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    tracing::debug!(
+                        "导出目标目录不支持 hard_link，降级为 create_new 原子创建并拷贝 ({}): {}",
+                        candidate_path.display(),
+                        err
+                    );
+                    hard_link_unavailable = true;
+                }
+            }
+        }
+
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
+        {
+            Ok(mut dst) => {
+                let copy_res = (|| -> Result<(), String> {
+                    let mut src = std::fs::File::open(temp_path)
+                        .map_err(|e| format!("读取导出临时文件失败: {}", e))?;
+                    std::io::copy(&mut src, &mut dst)
+                        .map_err(|e| format!("写入导出文件失败: {}", e))?;
+                    dst.flush()
+                        .map_err(|e| format!("刷新导出文件失败: {}", e))?;
+                    dst.sync_all()
+                        .map_err(|e| format!("同步导出文件到磁盘失败: {}", e))?;
+                    Ok(())
+                })();
+                drop(dst);
+                if let Err(err) = copy_res {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(err);
+                }
+                return Ok((candidate_name, candidate_path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("保存导出文件失败: {}", err)),
+        }
+    }
+
+    Err("同名导出文件过多，请更换文件名后重试".to_string())
+}
+
+/// 24. 将协作文档原子写入接收目录（先写同目录 `.qdrop-export-*.part`、`sync_all` 刷盘，再优先 `hard_link` 防覆盖提交）。
+/// 用于规避 macOS WKWebView `<a download>` 对 blob URL 失效问题，并支持导出后一键在文件管理器中定位。
+#[tauri::command]
+pub async fn export_collab_file(
+    engine: State<'_, QDropEngine>,
+    file_name: String,
+    content: String,
+) -> Result<ExportCollabResult, String> {
+    let (clean_name, stem, ext) = validate_collab_export_name(&file_name)?;
+    let dir_str = engine.settings().download_dir;
+    let target_dir = if dir_str.trim().is_empty() {
+        qdrop_core::storage::default_download_dir()
+    } else {
+        PathBuf::from(dir_str)
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("创建导出目录失败: {}", e))?;
+
+        let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_path = target_dir.join(format!(
+            ".qdrop-export-{}-{}-{}.part",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| format!("创建导出临时文件失败: {}", e))?;
+        let _temp_guard = ExportTempGuard::new(temp_path.clone());
+
+        let bytes = content.as_bytes();
+        file.write_all(bytes)
+            .map_err(|e| format!("写入导出内容失败: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("刷新导出文件失败: {}", e))?;
+        file.sync_all()
+            .map_err(|e| format!("同步导出文件到磁盘失败: {}", e))?;
+        drop(file);
+
+        let (final_name, final_path) =
+            commit_export_file_no_overwrite(&temp_path, &target_dir, &clean_name, &stem, &ext)?;
+
+        Ok(ExportCollabResult {
+            file_name: final_name,
+            local_path: final_path.to_string_lossy().to_string(),
+            size_bytes: bytes.len() as u64,
+        })
+    })
+    .await
+    .map_err(|e| format!("导出协作文档任务失败: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{commit_export_file_no_overwrite, validate_collab_export_name};
+
+    #[test]
+    fn test_validate_collab_export_name_security_and_valid() {
+        assert!(validate_collab_export_name("C:evil.md").is_err());
+        assert!(validate_collab_export_name("CON.md").is_err());
+        assert!(validate_collab_export_name("nul.txt").is_err());
+        assert!(validate_collab_export_name("a:b.md").is_err());
+        assert!(validate_collab_export_name("CON.extra.md").is_err());
+        assert!(validate_collab_export_name("lpt1.txt").is_err());
+        assert!(validate_collab_export_name("note .md").is_err());
+        assert!(validate_collab_export_name("note.md ").is_err());
+        assert!(validate_collab_export_name("note.md.").is_err());
+        assert!(validate_collab_export_name("a<b.md").is_err());
+        assert!(validate_collab_export_name("a>b.md").is_err());
+        assert!(validate_collab_export_name("a\"b.md").is_err());
+        assert!(validate_collab_export_name("a|b.md").is_err());
+        assert!(validate_collab_export_name("a?b.md").is_err());
+        assert!(validate_collab_export_name("a*b.md").is_err());
+
+        let (clean_md, stem_md, ext_md) =
+            validate_collab_export_name("协作文档.md").expect("正常 .md 应放行");
+        assert_eq!(clean_md, "协作文档.md");
+        assert_eq!(stem_md, "协作文档");
+        assert_eq!(ext_md, "md");
+
+        let (clean_txt, stem_txt, ext_txt) =
+            validate_collab_export_name("notes-2026.txt").expect("正常 .txt 应放行");
+        assert_eq!(clean_txt, "notes-2026.txt");
+        assert_eq!(stem_txt, "notes-2026");
+        assert_eq!(ext_txt, "txt");
+    }
+
+    #[test]
+    fn test_commit_export_file_no_overwrite_increments_suffix() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qdrop-export-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("创建测试目录失败");
+
+        let original_path = dir.join("note.md");
+        std::fs::write(&original_path, "original").expect("写入原始文件失败");
+
+        let temp_path = dir.join(".qdrop-export-test.part");
+        std::fs::write(&temp_path, "new-content").expect("写入临时文件失败");
+
+        let (final_name, final_path) =
+            commit_export_file_no_overwrite(&temp_path, &dir, "note.md", "note", "md")
+                .expect("同名导出应递增序号成功");
+
+        assert_eq!(final_name, "note (1).md");
+        assert_eq!(final_path, dir.join("note (1).md"));
+        assert_eq!(
+            std::fs::read_to_string(&original_path).expect("读取原文件失败"),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&final_path).expect("读取新文件失败"),
+            "new-content"
+        );
+        assert!(temp_path.exists(), "临时文件应保留给 ExportTempGuard 清理");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

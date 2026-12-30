@@ -777,14 +777,22 @@ function SwitchPill({
       role="switch"
       aria-checked={checked}
       onClick={onChange}
-      className="relative h-5 w-9 shrink-0 rounded-full p-0.5 transition-all duration-200"
+      className="relative h-5 w-9 shrink-0 overflow-hidden rounded-full p-[3px] transition-shadow duration-200 ease-out"
       style={{
-        background: checked ? 'var(--brand-gradient)' : 'var(--bg-inset)',
-        border: checked ? '1px solid transparent' : '1px solid var(--border-default)',
+        background: 'var(--bg-inset)',
+        boxShadow: checked ? 'none' : 'inset 0 0 0 1px var(--border-default)',
       }}
     >
       <span
-        className={`block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 rounded-full transition-opacity duration-200 ease-out"
+        style={{
+          background: 'var(--brand-gradient)',
+          opacity: checked ? 1 : 0,
+        }}
+      />
+      <span
+        className={`relative z-10 block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-out ${
           checked ? 'translate-x-4' : 'translate-x-0'
         }`}
       />

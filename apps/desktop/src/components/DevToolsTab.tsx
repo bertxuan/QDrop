@@ -23,6 +23,11 @@ import {
   formatSpeed,
   getDirectionLabel,
 } from '../utils/format';
+import {
+  formatHotkeyDisplay,
+  IS_MACOS,
+  LOCATE_DIR_LABEL,
+} from '../utils/platform';
 import { DraggableTabBar } from './DraggableTabBar';
 
 const HISTORY_BATCH_SIZE = 40;
@@ -304,7 +309,8 @@ export function DevToolsTab({
                             onClick={() => void onRevealFile(rec.localPath!)}
                             className="flex h-6.5 w-6.5 items-center justify-center rounded-full hover:bg-[var(--bg-inset)]"
                             style={{ color: 'var(--text-tertiary)' }}
-                            title="定位目录"
+                            title={LOCATE_DIR_LABEL}
+                            aria-label={LOCATE_DIR_LABEL}
                           >
                             <FolderOpen className="h-3 w-3" />
                           </button>
@@ -449,8 +455,12 @@ export function DevToolsTab({
               }
             />
             <SettingRow
-              title="启动时静默驻留托盘"
-              desc="开启后首次启动直接驻留系统托盘；再次打开应用或点击托盘图标可唤起主窗"
+              title={IS_MACOS ? '启动时静默驻留菜单栏' : '启动时静默驻留托盘'}
+              desc={
+                IS_MACOS
+                  ? '开启后首次启动直接驻留顶部菜单栏；点击程序坞或菜单栏图标可唤起主窗'
+                  : '开启后首次启动直接驻留系统托盘；再次打开应用或点击托盘图标可唤起主窗'
+              }
               checked={settings.startMinimizedToTray}
               onToggle={() =>
                 void onUpdateSettings({
@@ -553,7 +563,8 @@ export function DevToolsTab({
             >
               <span>全局快捷键（悬浮胶囊 / 发剪贴板）</span>
               <span className="font-mono-tabular">
-                {settings.globalHotkeyShelf} · {settings.globalHotkeyClipboard}
+                {formatHotkeyDisplay(settings.globalHotkeyShelf)} ·{' '}
+                {formatHotkeyDisplay(settings.globalHotkeyClipboard)}
               </span>
             </div>
           </section>
@@ -608,16 +619,22 @@ function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       onClick={onChange}
-      className="relative h-5 w-9 shrink-0 rounded-full p-0.5 transition-all duration-200"
+      className="relative h-5 w-9 shrink-0 overflow-hidden rounded-full p-[3px] transition-shadow duration-200 ease-out"
       style={{
-        background: checked ? 'var(--brand-gradient)' : 'var(--bg-inset)',
-        border: checked
-          ? '1px solid transparent'
-          : '1px solid var(--border-default)',
+        background: 'var(--bg-inset)',
+        boxShadow: checked ? 'none' : 'inset 0 0 0 1px var(--border-default)',
       }}
     >
       <span
-        className={`block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 rounded-full transition-opacity duration-200 ease-out"
+        style={{
+          background: 'var(--brand-gradient)',
+          opacity: checked ? 1 : 0,
+        }}
+      />
+      <span
+        className={`relative z-10 block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-out ${
           checked ? 'translate-x-4' : 'translate-x-0'
         }`}
       />

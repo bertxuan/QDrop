@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { TRAY_NAME_LABEL } from '../utils/platform';
 
 interface TitleBarProps {
   shelfVisible: boolean;
@@ -42,7 +43,7 @@ export function TitleBar({
         data-tauri-drag-region
         className="flex items-center gap-2"
       >
-        <div className="relative flex items-center">
+        <div className="pointer-events-none relative flex items-center">
           <BrandLogo size={24} className="drop-shadow-sm" />
           <span
             className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-canvas)]"
@@ -51,7 +52,6 @@ export function TitleBar({
                 ? 'var(--brand-cyan)'
                 : 'var(--status-warning)',
             }}
-            title={serverRunning ? '局域网服务在线' : '服务未启动'}
           />
         </div>
         <span
@@ -132,8 +132,8 @@ export function TitleBar({
           onClick={onHideToTray}
           className="flex h-7 w-7 items-center justify-center rounded-full transition-all duration-150 hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] active:scale-95"
           style={{ color: 'var(--text-secondary)' }}
-          title="隐藏到系统托盘"
-          aria-label="隐藏到系统托盘"
+          title={`隐藏到${TRAY_NAME_LABEL}`}
+          aria-label={`隐藏到${TRAY_NAME_LABEL}`}
         >
           <X className="h-3.5 w-3.5" />
         </button>

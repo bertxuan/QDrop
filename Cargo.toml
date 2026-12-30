@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["Bertxuan"]
 license = "MIT"
@@ -32,3 +32,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Internal workspace crate
 qdrop-core = { path = "crates/qdrop-core" }
+
+# Release 二进制瘦身（strip 调试符号 + thin LTO，兼顾包体体积与 CI 编译速度）
+[profile.release]
+strip = "symbols"
+lto = "thin"
