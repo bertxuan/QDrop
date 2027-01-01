@@ -8,8 +8,10 @@ import {
 } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   FileImage,
   FileText,
   Laptop,
@@ -17,6 +19,7 @@ import {
   Monitor,
   Orbit,
   Package,
+  Paperclip,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -47,6 +50,7 @@ import {
   playSonarPing,
   prewarmSoundEngine,
 } from '../utils/sound';
+import { pickFiles } from '../api/bridge';
 import { useActiveTransfers } from '../utils/transferStore';
 
 interface RadarTabProps {
@@ -60,6 +64,13 @@ interface RadarTabProps {
   onRefreshPeers: () => Promise<void>;
   onSendToPeer: (peerId: string, itemIds: string[]) => Promise<boolean>;
   onSendPulseWave?: (clientId: string, itemId?: string | null) => Promise<boolean>;
+  onSendPulseToPeer?: (peerId: string, itemId?: string | null) => Promise<boolean>;
+  onSendTextToPeer?: (
+    peerId: string,
+    content: string,
+    title?: string | null,
+  ) => Promise<boolean>;
+  onSendFilesToPeer?: (peerId: string, paths: string[]) => Promise<boolean>;
   onToast?: (level: ToastLevel, title: string, description?: string) => void;
 }
 
@@ -267,10 +278,17 @@ export function RadarTab({
   onRefreshPeers,
   onSendToPeer,
   onSendPulseWave,
+  onSendPulseToPeer,
+  onSendTextToPeer,
+  onSendFilesToPeer,
   onToast,
 }: RadarTabProps) {
   const [selectedPeer, setSelectedPeer] = useState<PeerDevice | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [peerTextDraft, setPeerTextDraft] = useState('');
+  const [sendingPeerTextIds, setSendingPeerTextIds] = useState<Record<string, boolean>>({});
+  const [sendingPeerFilesIds, setSendingPeerFilesIds] = useState<Record<string, boolean>>({});
+  const [roomPickerOpen, setRoomPickerOpen] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [sending, setSending] = useState(false);
   const [ghostDrag, setGhostDrag] = useState<GhostDrag | null>(null);
@@ -298,7 +316,7 @@ export function RadarTab({
   const trayScrollRef = useRef<HTMLDivElement>(null);
   const trayContentRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const listCardRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const listCardRefs = useRef<Record<string, HTMLElement | null>>({});
 
   // 单 Canvas + 单 rAF 引擎状态（全 ref 驱动，零 React 逐帧重渲染）
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -314,6 +332,13 @@ export function RadarTab({
   const pendingLaunchRef = useRef<PendingOrbLaunch | null>(null);
   const stageMetricsRef = useRef({ width: 360, height: STAGE_HEIGHT, dpr: 1 });
   const mountedRef = useRef(true);
+  const refreshingRef = useRef(false);
+  const selectedPeerIdRef = useRef<string | null>(null);
+  selectedPeerIdRef.current = selectedPeer?.id ?? null;
+  const sendingPeerTextIdsRef = useRef<Record<string, boolean>>({});
+  sendingPeerTextIdsRef.current = sendingPeerTextIds;
+  const sendingPeerFilesIdsRef = useRef<Record<string, boolean>>({});
+  sendingPeerFilesIdsRef.current = sendingPeerFilesIds;
 
   const timersRef = useRef<number[]>([]);
   const slingResetGenRef = useRef(0);
@@ -342,6 +367,12 @@ export function RadarTab({
   onSendToPeerRef.current = onSendToPeer;
   const onSendPulseWaveRef = useRef(onSendPulseWave);
   onSendPulseWaveRef.current = onSendPulseWave;
+  const onSendPulseToPeerRef = useRef(onSendPulseToPeer);
+  onSendPulseToPeerRef.current = onSendPulseToPeer;
+  const onSendTextToPeerRef = useRef(onSendTextToPeer);
+  onSendTextToPeerRef.current = onSendTextToPeer;
+  const onSendFilesToPeerRef = useRef(onSendFilesToPeer);
+  onSendFilesToPeerRef.current = onSendFilesToPeer;
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
 
@@ -399,12 +430,21 @@ export function RadarTab({
 
   const draggingItemId = ghostDrag?.itemId ?? null;
 
-  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+  const sendingPeerText = selectedPeer
+    ? Boolean(sendingPeerTextIds[selectedPeer.id])
+    : false;
+  const sendingPeerFiles = selectedPeer
+    ? Boolean(sendingPeerFilesIds[selectedPeer.id])
+    : false;
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number): number => {
+    if (!mountedRef.current) return -1;
     const id = window.setTimeout(() => {
       timersRef.current = timersRef.current.filter((t) => t !== id);
       fn();
     }, ms);
     timersRef.current.push(id);
+    return id;
   }, []);
 
   /** 轻量音效节流（70ms 冷却防极端连点爆音） */
@@ -1275,6 +1315,8 @@ export function RadarTab({
   }, [ensureLoopRunning, syncCanvasSize]);
 
   const handleRefresh = async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     triggerSonarPulse();
     playThrottledSonarSound();
     setRefreshing(true);
@@ -1283,7 +1325,15 @@ export function RadarTab({
     } catch (err) {
       onToastRef.current?.('error', '扫描节点失败', String(err));
     } finally {
-      scheduleTimer(() => setRefreshing(false), 420);
+      scheduleTimer(() => {
+        refreshingRef.current = false;
+        if (mountedRef.current) {
+          setRefreshing(false);
+        }
+      }, 420);
+      if (!mountedRef.current) {
+        refreshingRef.current = false;
+      }
     }
   };
 
@@ -1330,6 +1380,8 @@ export function RadarTab({
   const openPeer = useCallback(
     (peer: PeerDevice, shouldLaunchOnPageSwitch = false) => {
       setSelectedPeer(peer);
+      setPeerTextDraft('');
+      setRoomPickerOpen(itemsRef.current.length > 0);
       if (itemsRef.current.length > 0) {
         setSelectedIds([itemsRef.current[0].id]);
       } else {
@@ -1350,6 +1402,113 @@ export function RadarTab({
     },
     [safeOrbitPage],
   );
+
+  /** 向外轨电脑节点发送跨电脑星轨光波（不展开面板） */
+  const handlePulsePeer = useCallback(
+    (peer: PeerDevice) => {
+      const friendly = getFriendlyDeviceName(peer.name, peer.id, peer.platform);
+      focusAndLaunchToPeer(peer);
+      if (onSendPulseToPeerRef.current) {
+        void onSendPulseToPeerRef.current(peer.id, null)
+          .then((ok) => {
+            if (ok) {
+              onToastRef.current?.('success', `已向 ${friendly} 发送星轨光波`);
+            }
+          })
+          .catch(() => {});
+      } else {
+        onToastRef.current?.('success', `已向 ${friendly} 发送星轨光波`);
+      }
+    },
+    [focusAndLaunchToPeer],
+  );
+
+  const handleSendPeerText = async () => {
+    const trimmed = peerTextDraft.trim();
+    if (
+      !selectedPeer ||
+      !trimmed ||
+      sendingPeerTextIdsRef.current[selectedPeer.id] ||
+      !onSendTextToPeerRef.current
+    ) {
+      return;
+    }
+    const peerSnapshot = selectedPeer;
+    sendingPeerTextIdsRef.current = {
+      ...sendingPeerTextIdsRef.current,
+      [peerSnapshot.id]: true,
+    };
+    setSendingPeerTextIds((prev) => ({ ...prev, [peerSnapshot.id]: true }));
+    focusAndLaunchToPeer(peerSnapshot);
+    try {
+      const ok = await onSendTextToPeerRef.current(peerSnapshot.id, trimmed, null);
+      if (ok) {
+        setPeerTextDraft((cur) =>
+          selectedPeerIdRef.current === peerSnapshot.id && cur.trim() === trimmed
+            ? ''
+            : cur,
+        );
+      }
+    } catch {
+      // 失败保留输入内容便于重试
+    } finally {
+      const nextRef = { ...sendingPeerTextIdsRef.current };
+      delete nextRef[peerSnapshot.id];
+      sendingPeerTextIdsRef.current = nextRef;
+      if (mountedRef.current) {
+        setSendingPeerTextIds((prev) => {
+          if (!prev[peerSnapshot.id]) return prev;
+          const next = { ...prev };
+          delete next[peerSnapshot.id];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handlePickAndSendPeerFiles = async () => {
+    if (
+      !selectedPeer ||
+      sendingPeerFilesIdsRef.current[selectedPeer.id] ||
+      !onSendFilesToPeerRef.current
+    ) {
+      return;
+    }
+    const peerSnapshot = selectedPeer;
+    let paths: string[] = [];
+    try {
+      paths = await pickFiles(true);
+    } catch (err) {
+      onToastRef.current?.('error', '选择文件失败', String(err));
+      return;
+    }
+    if (paths.length === 0 || sendingPeerFilesIdsRef.current[peerSnapshot.id]) {
+      return;
+    }
+    sendingPeerFilesIdsRef.current = {
+      ...sendingPeerFilesIdsRef.current,
+      [peerSnapshot.id]: true,
+    };
+    setSendingPeerFilesIds((prev) => ({ ...prev, [peerSnapshot.id]: true }));
+    focusAndLaunchToPeer(peerSnapshot);
+    try {
+      await onSendFilesToPeerRef.current(peerSnapshot.id, paths);
+    } catch {
+      // 错误提示由上层回调处理
+    } finally {
+      const nextRef = { ...sendingPeerFilesIdsRef.current };
+      delete nextRef[peerSnapshot.id];
+      sendingPeerFilesIdsRef.current = nextRef;
+      if (mountedRef.current) {
+        setSendingPeerFilesIds((prev) => {
+          if (!prev[peerSnapshot.id]) return prev;
+          const next = { ...prev };
+          delete next[peerSnapshot.id];
+          return next;
+        });
+      }
+    }
+  };
 
   const toggleItem = (id: string) => {
     setSelectedIds((prev) =>
@@ -1725,8 +1884,9 @@ export function RadarTab({
         </div>
         <button
           type="button"
+          disabled={refreshing}
           onClick={() => void handleRefresh()}
-          className="glass-card flex h-7.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-surface-hover)] active:scale-95"
+          className="glass-card flex h-7.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-surface-hover)] active:scale-95 disabled:opacity-60"
           style={{ color: 'var(--text-secondary)' }}
         >
           <RefreshCw
@@ -2387,14 +2547,21 @@ export function RadarTab({
                 const cardKey = `peer:${peer.id}`;
                 const isCardMagnet = Boolean(draggingItemId) && magnetTargetKey === cardKey;
                 return (
-                  <button
+                  <div
                     key={`list-peer-${peer.id}`}
                     ref={(el) => {
                       listCardRefs.current[cardKey] = el;
                     }}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => openPeer(peer, true)}
-                    className={`glass-card glass-card-hover flex w-full items-center justify-between text-left transition-all duration-150 ${
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        openPeer(peer, true);
+                      }
+                    }}
+                    className={`glass-card glass-card-hover flex w-full cursor-pointer items-center justify-between text-left transition-all duration-150 focus:outline-none ${
                       isHighDensityList
                         ? 'gap-1.5 rounded-[14px] px-2.5 py-2'
                         : 'gap-2.5 rounded-[16px] px-3 py-2.5'
@@ -2409,7 +2576,7 @@ export function RadarTab({
                           }
                         : undefined
                     }
-                    title={`${friendly} · 外轨 · ${peer.ip}:${peer.port}（支持直接拖卡直传）`}
+                    title={`${friendly} · 外轨 · ${peer.ip}:${peer.port}（点击互动或直传，支持直接拖卡甩传）`}
                   >
                     <div
                       className={`flex min-w-0 items-center ${
@@ -2450,25 +2617,51 @@ export function RadarTab({
                       </div>
                     </div>
                     {!isHighDensityList && (
-                      <span
-                        className="flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                        style={
-                          isCardMagnet
-                            ? {
-                                background: 'var(--brand-gradient)',
-                                color: '#FFFFFF',
-                              }
-                            : {
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {isCardMagnet ? (
+                          <span
+                            className="flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                            style={{
+                              background: 'var(--brand-gradient)',
+                              color: '#FFFFFF',
+                            }}
+                          >
+                            <Send className="h-3 w-3" />
+                            松手直传
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handlePulsePeer(peer);
+                              }}
+                              className="flex h-6.5 shrink-0 items-center gap-1 rounded-full px-2.5 text-[10.5px] font-medium transition hover:brightness-95 active:scale-95"
+                              style={{
+                                background: 'var(--status-success-bg)',
+                                color: 'var(--status-success)',
+                              }}
+                              title={`向 ${friendly} 发送星轨光波`}
+                            >
+                              <Sparkles className="h-2.5 w-2.5" />
+                              <span>发个光波</span>
+                            </button>
+                            <span
+                              className="flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                              style={{
                                 background: 'var(--brand-gradient-soft)',
                                 color: 'var(--text-brand)',
-                              }
-                        }
-                      >
-                        <Send className="h-3 w-3" />
-                        {isCardMagnet ? '松手直传' : '直传'}
-                      </span>
+                              }}
+                            >
+                              <Send className="h-3 w-3" />
+                              互动
+                            </span>
+                          </>
+                        )}
+                      </div>
                     )}
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -2476,13 +2669,14 @@ export function RadarTab({
         </div>
       )}
 
-      {/* 选中外轨节点的发送面板 */}
+      {/* 选中外轨电脑节点的轻量「电脑互动面板」 */}
       {selectedPeer && (
-        <div className="glass-card animate-panel-in rounded-[20px] p-3">
-          <div className="mb-2.5 flex items-center justify-between">
+        <div className="glass-card animate-panel-in space-y-2.5 rounded-[20px] p-3">
+          {/* 1. 顶部：设备名 + IP:端口 + 快捷「发个光波」+ 关闭 */}
+          <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <div
-                className="flex h-7 w-7 items-center justify-center rounded-full"
+                className="flex h-7.5 w-7.5 shrink-0 items-center justify-center rounded-full"
                 style={{
                   background: 'var(--brand-gradient-soft)',
                   color: 'var(--text-brand)',
@@ -2498,7 +2692,6 @@ export function RadarTab({
                   className="truncate text-[12.5px] font-semibold"
                   style={{ color: 'var(--text-primary)' }}
                 >
-                  发送给{' '}
                   {getFriendlyDeviceName(
                     selectedPeer.name,
                     selectedPeer.id,
@@ -2506,105 +2699,211 @@ export function RadarTab({
                   )}
                 </p>
                 <p
-                  className="font-mono-tabular text-[10px]"
+                  className="font-mono-tabular truncate text-[10px]"
                   style={{ color: 'var(--text-tertiary)' }}
                 >
                   {selectedPeer.ip}:{selectedPeer.port}
                 </p>
               </div>
             </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => handlePulsePeer(selectedPeer)}
+                className="flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[10.5px] font-medium transition hover:brightness-95 active:scale-95"
+                style={{
+                  background: 'var(--status-success-bg)',
+                  color: 'var(--status-success)',
+                }}
+                title="向对方电脑发射星轨光波"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>发个光波</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedPeer(null)}
+                className="flex h-6.5 w-6.5 items-center justify-center rounded-full hover:bg-[var(--bg-inset)]"
+                style={{ color: 'var(--text-tertiary)' }}
+                aria-label="关闭互动面板"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* 2. 直接发消息输入框（回车直发，Shift+Enter 换行） */}
+          <div
+            className="flex items-end gap-1.5 rounded-2xl border p-1.5 pl-2.5 transition focus-within:border-[var(--border-brand)]"
+            style={{
+              background: 'var(--bg-inset)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <textarea
+              rows={1}
+              value={peerTextDraft}
+              onChange={(e) => setPeerTextDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.nativeEvent.keyCode !== 229
+                ) {
+                  e.preventDefault();
+                  void handleSendPeerText();
+                }
+              }}
+              placeholder="直接发消息到对方电脑（回车发送）…"
+              className="qdrop-scroll max-h-20 min-h-[26px] flex-1 resize-none bg-transparent py-1 text-[12px] leading-snug outline-none"
+              style={{ color: 'var(--text-primary)' }}
+            />
             <button
               type="button"
-              onClick={() => setSelectedPeer(null)}
-              className="flex h-6.5 w-6.5 items-center justify-center rounded-full hover:bg-[var(--bg-inset)]"
-              style={{ color: 'var(--text-tertiary)' }}
+              disabled={!peerTextDraft.trim() || sendingPeerText}
+              onClick={() => void handleSendPeerText()}
+              className="flex h-7 shrink-0 items-center gap-1 rounded-full px-3 text-[11px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
+              style={{
+                background: 'var(--brand-gradient)',
+                boxShadow: 'var(--shadow-brand)',
+              }}
+              title="直投文本到对方电脑房间"
             >
-              <X className="h-3.5 w-3.5" />
+              <Send className="h-3 w-3" />
+              <span>{sendingPeerText ? '发送中' : '发送'}</span>
             </button>
           </div>
 
-          {items.length === 0 ? (
-            <p
-              className="py-4 text-center text-[12px]"
+          {/* 3. 直接选文件直传按钮 */}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={sendingPeerFiles}
+              onClick={() => void handlePickAndSendPeerFiles()}
+              className="glass-card flex h-7.5 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium transition hover:border-[var(--border-brand)] hover:bg-[var(--bg-surface-hover)] active:scale-95 disabled:opacity-50"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              <Paperclip
+                className="h-3.5 w-3.5"
+                style={{ color: 'var(--text-brand)' }}
+              />
+              <span>{sendingPeerFiles ? '正在直传文件…' : '选文件直传'}</span>
+            </button>
+            <span
+              className="text-[10.5px]"
               style={{ color: 'var(--text-tertiary)' }}
             >
-              当前房间还没有条目，先去房间添加文件吧
-            </p>
-          ) : (
-            <>
-              <div className="qdrop-scroll max-h-36 space-y-1 overflow-y-auto pr-0.5">
-                {items.map((item) => {
-                  const checked = selectedIds.includes(item.id);
-                  const displayLabel = getItemDisplayLabel(item);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => toggleItem(item.id)}
-                      className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors"
-                      style={{
-                        background: checked
-                          ? 'var(--brand-gradient-soft)'
-                          : 'var(--bg-inset)',
-                      }}
-                      title={displayLabel}
-                    >
-                      <span
-                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-md border"
-                        style={{
-                          borderColor: checked
-                            ? 'transparent'
-                            : 'var(--border-default)',
-                          background: checked
-                            ? 'var(--brand-gradient)'
-                            : 'transparent',
-                          color: '#FFFFFF',
-                        }}
-                      >
-                        {checked && <Check className="h-2.5 w-2.5" />}
-                      </span>
-                      <span
-                        className="min-w-0 flex-1 truncate text-[12px]"
-                        style={{ color: 'var(--text-primary)' }}
-                      >
-                        {displayLabel}
-                      </span>
-                      {item.fileMeta && (
-                        <span
-                          className="font-mono-tabular shrink-0 text-[10px]"
-                          style={{ color: 'var(--text-tertiary)' }}
-                        >
-                          {formatBytes(item.fileMeta.sizeBytes)}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+              免配对直投对方电脑房间
+            </span>
+          </div>
 
-              <div className="mt-2.5 flex items-center justify-between gap-2">
-                <span
-                  className="text-[11px]"
-                  style={{ color: 'var(--text-tertiary)' }}
-                >
-                  已选 {selectedIds.length} 项
-                </span>
+          {/* 4. 下方紧凑保留「从当前房间勾选直传」 */}
+          <div
+            className="border-t pt-2"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            {items.length === 0 ? (
+              <p
+                className="py-1 text-center text-[11px]"
+                style={{ color: 'var(--text-tertiary)' }}
+              >
+                当前房间暂无内容，上方可直接发消息或选文件直传
+              </p>
+            ) : (
+              <>
                 <button
                   type="button"
-                  disabled={selectedIds.length === 0 || sending}
-                  onClick={() => void handleSend()}
-                  className="flex h-7.5 items-center gap-1 rounded-full px-3.5 text-[11.5px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
-                  style={{
-                    background: 'var(--brand-gradient)',
-                    boxShadow: 'var(--shadow-brand)',
-                  }}
+                  onClick={() => setRoomPickerOpen((v) => !v)}
+                  className="flex w-full items-center justify-between rounded-lg px-1 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-inset)]"
+                  style={{ color: 'var(--text-secondary)' }}
                 >
-                  <Send className="h-3 w-3" />
-                  <span>{sending ? '发射中…' : '立即直传'}</span>
+                  <span>从当前房间勾选直传（{items.length} 项）</span>
+                  {roomPickerOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
                 </button>
-              </div>
-            </>
-          )}
+
+                {roomPickerOpen && (
+                  <div className="mt-1.5">
+                    <div className="qdrop-scroll max-h-28 space-y-1 overflow-y-auto pr-0.5">
+                      {items.map((item) => {
+                        const checked = selectedIds.includes(item.id);
+                        const displayLabel = getItemDisplayLabel(item);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => toggleItem(item.id)}
+                            className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors"
+                            style={{
+                              background: checked
+                                ? 'var(--brand-gradient-soft)'
+                                : 'var(--bg-inset)',
+                            }}
+                            title={displayLabel}
+                          >
+                            <span
+                              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-md border"
+                              style={{
+                                borderColor: checked
+                                  ? 'transparent'
+                                  : 'var(--border-default)',
+                                background: checked
+                                  ? 'var(--brand-gradient)'
+                                  : 'transparent',
+                                color: '#FFFFFF',
+                              }}
+                            >
+                              {checked && <Check className="h-2.5 w-2.5" />}
+                            </span>
+                            <span
+                              className="min-w-0 flex-1 truncate text-[11.5px]"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {displayLabel}
+                            </span>
+                            {item.fileMeta && (
+                              <span
+                                className="font-mono-tabular shrink-0 text-[10px]"
+                                style={{ color: 'var(--text-tertiary)' }}
+                              >
+                                {formatBytes(item.fileMeta.sizeBytes)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span
+                        className="text-[11px]"
+                        style={{ color: 'var(--text-tertiary)' }}
+                      >
+                        已选 {selectedIds.length} 项
+                      </span>
+                      <button
+                        type="button"
+                        disabled={selectedIds.length === 0 || sending}
+                        onClick={() => void handleSend()}
+                        className="flex h-7 items-center gap-1 rounded-full px-3 text-[11px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
+                        style={{
+                          background: 'var(--brand-gradient)',
+                          boxShadow: 'var(--shadow-brand)',
+                        }}
+                      >
+                        <Send className="h-3 w-3" />
+                        <span>{sending ? '发射中…' : '立即直传'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
 

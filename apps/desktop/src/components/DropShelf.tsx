@@ -84,7 +84,7 @@ interface IslandPayload {
   phase: IslandPhase;
   actionLabel: string;
   subtitle: string;
-  kind: ItemKind | 'clipboard';
+  kind: ItemKind | 'clipboard' | 'pulse';
   progress: number;
   thumbUrl: string | null;
   transferId?: string | null;
@@ -122,7 +122,8 @@ function miniIconFor(item: RoomItem) {
   return <FileText className="h-3.5 w-3.5" />;
 }
 
-function islandIconFor(kind: ItemKind | 'clipboard') {
+function islandIconFor(kind: ItemKind | 'clipboard' | 'pulse') {
+  if (kind === 'pulse') return <Sparkles className="h-4 w-4" />;
   if (kind === 'clipboard') return <ClipboardPaste className="h-4 w-4" />;
   if (kind === 'image') return <ImageIcon className="h-4 w-4" />;
   if (kind === 'package') return <Package className="h-4 w-4" />;
@@ -1078,6 +1079,24 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
         const isActive =
           ev.payload.status === 'active' || ev.payload.status === 'pending';
         triggerIsland(payload, isActive ? null : ISLAND_COMPLETE_HOLD_MS);
+      } else if (ev.type === 'pulseWave') {
+        if (ev.payload.targetClientId !== 'host') return;
+        if (modeRef.current === 'expanded') return;
+        const sender = ev.payload.senderName?.trim() || '局域网电脑';
+        const itemTitle = ev.payload.itemTitle?.trim() || null;
+        triggerIsland(
+          {
+            id: `pulse_${ev.payload.sentAt}_${Math.random().toString(36).slice(2, 6)}`,
+            phase: 'received',
+            actionLabel: '收到星轨光波',
+            subtitle: itemTitle ? `${sender} · ${itemTitle}` : sender,
+            kind: 'pulse',
+            progress: 100,
+            thumbUrl: null,
+            itemId: ev.payload.itemId ?? undefined,
+          },
+          ISLAND_ITEM_DURATION_MS,
+        );
       }
     };
 

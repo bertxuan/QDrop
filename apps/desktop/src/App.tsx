@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type SetStateAction,
+} from 'react';
 import type {
   AppStateSnapshot,
   ToastLevel,
@@ -295,6 +301,8 @@ export function App() {
       } else if (event.type === 'roomCleared') {
         // 清房时同步清空残留僵尸活跃进度条
         setTransfersSnapshot([]);
+      } else if (event.type === 'pulseWave') {
+        return;
       } else if (event.type === 'error') {
         pushToast('error', event.payload.code, event.payload.message);
       }
@@ -439,6 +447,18 @@ export function App() {
     };
   }, [dismissToast, isShelf, pushToast]);
 
+  const handleStateChange = useCallback(
+    (next: SetStateAction<AppStateSnapshot>) => {
+      setState((prev) => {
+        if (typeof next === 'function') {
+          return prev ? next(prev) : prev;
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
   if (!state) {
     return (
       <div
@@ -464,7 +484,7 @@ export function App() {
           clientId={clientId}
           autoCopyClipboard={autoCopyClipboard}
           lastIncomingItem={lastIncomingItem}
-          onStateChange={setState}
+          onStateChange={handleStateChange}
           onAutoCopyChange={setAutoCopyClipboard}
           onToast={pushToast}
           onDismissToast={dismissToast}

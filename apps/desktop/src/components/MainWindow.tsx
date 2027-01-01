@@ -7,8 +7,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type Dispatch,
   type ErrorInfo,
   type ReactNode,
+  type SetStateAction,
 } from 'react';
 import {
   FileText,
@@ -39,7 +41,6 @@ import {
   hideWindow,
   isTauriEnv,
   isWindowAlwaysOnTop,
-  listPeers,
   listenWsEvent,
   minimizeWindow,
   openExternalUrl,
@@ -47,9 +48,14 @@ import {
   pickFiles,
   pickFolder,
   pushClipboardToRoom,
+  refreshNetwork,
+  refreshPeers,
   removeItem,
   revealInExplorer,
+  sendFilesToPeer,
+  sendPulseToPeer,
   sendPulseWave,
+  sendTextToPeer,
   sendToPeer,
   setWindowAlwaysOnTop,
   subscribeFileDragDrop,
@@ -200,6 +206,7 @@ function TabSkeleton() {
 
 const LS_AUTO_COPY = 'qdrop.autoCopyClipboard';
 const CLIENT_AURORA_COOLDOWN_MS = 5 * 60 * 1000;
+const PEER_PULSE_AUDIO_COOLDOWN_MS = 2000;
 const CLIPBOARD_UNDO_DURATION_MS = 5500;
 
 function formatClipboardPreview(item: RoomItem): string {
@@ -218,7 +225,7 @@ interface MainWindowProps {
   clientId: string;
   autoCopyClipboard: boolean;
   lastIncomingItem?: { id: string; seq: number } | null;
-  onStateChange: (next: AppStateSnapshot) => void;
+  onStateChange: Dispatch<SetStateAction<AppStateSnapshot>>;
   onAutoCopyChange: (enabled: boolean) => void;
   onToast: (
     level: ToastLevel,
@@ -269,7 +276,9 @@ export function MainWindow({
 
   const [history, setHistory] = useState<HistoryRecord[]>([]);
   const [exportingZip, setExportingZip] = useState(false);
+  const [refreshingNetwork, setRefreshingNetwork] = useState(false);
   const [auroraActive, setAuroraActive] = useState(false);
+  const [peerPulseActive, setPeerPulseActive] = useState(false);
   const [auroraBanner, setAuroraBanner] = useState<{ id: number; text: string } | null>(null);
   const [bottomCatchActive, setBottomCatchActive] = useState(false);
   const [recentRemoteIds, setRecentRemoteIds] = useState<Set<string>>(() => new Set());
@@ -317,9 +326,13 @@ export function MainWindow({
   const prevClientIdsRef = useRef<Set<string> | null>(null);
   const clientAuroraCooldownRef = useRef<Map<string, number>>(new Map());
   const auroraTimerRef = useRef<number | null>(null);
+  const peerPulseTimerRef = useRef<number | null>(null);
   const auroraBannerTimerRef = useRef<number | null>(null);
   const bottomCatchTimerRef = useRef<number | null>(null);
   const remoteItemTimersRef = useRef<number[]>([]);
+  const lastPeerPulseAudioAtRef = useRef(0);
+  const refreshingNetworkRef = useRef(false);
+  const networkOpSeqRef = useRef(0);
 
   const bannerVisible = Boolean(auroraBanner);
   useEffect(() => {
@@ -336,6 +349,7 @@ export function MainWindow({
   useEffect(() => {
     return () => {
       if (auroraTimerRef.current !== null) window.clearTimeout(auroraTimerRef.current);
+      if (peerPulseTimerRef.current !== null) window.clearTimeout(peerPulseTimerRef.current);
       if (auroraBannerTimerRef.current !== null) window.clearTimeout(auroraBannerTimerRef.current);
       if (bottomCatchTimerRef.current !== null) window.clearTimeout(bottomCatchTimerRef.current);
       remoteItemTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -539,10 +553,74 @@ export function MainWindow({
     void refreshHistory();
   }, [refreshHistory]);
 
-  /* 停留在历史记录子页时，收到新 itemAdded 自动节流刷新历史 */
+  /* 监听实时事件：历史节流刷新 + 跨电脑星轨光波接收动效 */
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void listenWsEvent((ev) => {
+      if (ev.type === 'pulseWave' && ev.payload.targetClientId === 'host') {
+        const sender = ev.payload.senderName?.trim() || '局域网电脑';
+        const itemTitle = ev.payload.itemTitle?.trim() || null;
+        const bannerText = itemTitle
+          ? `✨ ${sender} 提醒查看：${itemTitle}`
+          : `✨ ${sender} 发来星轨光波`;
+
+        if (stateRef.current.settings.soundEnabled) {
+          const now = Date.now();
+          if (now - lastPeerPulseAudioAtRef.current >= PEER_PULSE_AUDIO_COOLDOWN_MS) {
+            lastPeerPulseAudioAtRef.current = now;
+            playConnectChord();
+          }
+        }
+
+        setPeerPulseActive(false);
+        window.requestAnimationFrame(() => {
+          setPeerPulseActive(true);
+        });
+        if (peerPulseTimerRef.current !== null) {
+          window.clearTimeout(peerPulseTimerRef.current);
+        }
+        peerPulseTimerRef.current = window.setTimeout(() => {
+          setPeerPulseActive(false);
+          peerPulseTimerRef.current = null;
+        }, 1320);
+
+        setAuroraBanner({ id: Date.now(), text: bannerText });
+        if (auroraBannerTimerRef.current !== null) {
+          window.clearTimeout(auroraBannerTimerRef.current);
+        }
+        auroraBannerTimerRef.current = window.setTimeout(() => {
+          setAuroraBanner(null);
+          auroraBannerTimerRef.current = null;
+        }, 2800);
+
+        const pulsedItemId = ev.payload.itemId;
+        if (
+          pulsedItemId &&
+          stateRef.current.items.some((item) => item.id === pulsedItemId)
+        ) {
+          setActiveTab('room');
+          setRecentRemoteIds((prev) => {
+            if (prev.has(pulsedItemId)) return prev;
+            const next = new Set(prev);
+            next.add(pulsedItemId);
+            return next;
+          });
+          const tid = window.setTimeout(() => {
+            remoteItemTimersRef.current = remoteItemTimersRef.current.filter(
+              (t) => t !== tid,
+            );
+            setRecentRemoteIds((prev) => {
+              if (!prev.has(pulsedItemId)) return prev;
+              const next = new Set(prev);
+              next.delete(pulsedItemId);
+              return next;
+            });
+          }, 1800);
+          remoteItemTimersRef.current.push(tid);
+        }
+        return;
+      }
+
       if (ev.type !== 'itemAdded') return;
       if (activeTabRef.current !== 'tools' || toolsSubTabRef.current !== 'history') {
         return;
@@ -779,14 +857,52 @@ export function MainWindow({
   };
 
   const handleSwitchNetwork = async (interfaceName: string) => {
+    const seq = ++networkOpSeqRef.current;
     try {
       const snap = await switchNetwork(interfaceName);
+      if (networkOpSeqRef.current !== seq) return;
       onStateChange(snap);
       onToast('success', '已切换监听网卡', snap.serverUrl);
     } catch (err) {
+      if (networkOpSeqRef.current !== seq) return;
       onToast('error', '切换网卡失败', String(err));
     }
   };
+
+  const handleRefreshNetwork = useCallback(
+    async (silent = false) => {
+      if (refreshingNetworkRef.current) return;
+      refreshingNetworkRef.current = true;
+      const seq = ++networkOpSeqRef.current;
+      setRefreshingNetwork(true);
+      try {
+        const snap = await refreshNetwork(!silent);
+        if (networkOpSeqRef.current !== seq) return;
+        onStateChange((prev) => ({
+          ...prev,
+          interfaces: snap.interfaces,
+          bindIp: snap.bindIp,
+          serverUrl: snap.serverUrl,
+          qrUrl: snap.qrUrl,
+          settings: {
+            ...prev.settings,
+            preferredInterface: snap.settings.preferredInterface,
+          },
+        }));
+        if (!silent) {
+          onToast('success', '已刷新网络列表');
+        }
+      } catch (err) {
+        if (networkOpSeqRef.current === seq && !silent) {
+          onToast('error', '刷新网络失败', String(err));
+        }
+      } finally {
+        refreshingNetworkRef.current = false;
+        setRefreshingNetwork(false);
+      }
+    },
+    [onStateChange, onToast],
+  );
 
   const handleCopyText = useCallback(
     async (text: string, label = '已复制到剪贴板') => {
@@ -979,6 +1095,22 @@ export function MainWindow({
               }
         }
       >
+        {/* 跨电脑星轨光波接收涟漪（1.3s 青蓝边框极光脉冲，pointer-events-none 无遮挡） */}
+        {peerPulseActive && (
+          <div
+            aria-hidden="true"
+            className="animate-peer-pulse-ring pointer-events-none absolute inset-0 z-40 rounded-[inherit]"
+          >
+            <div
+              className="animate-peer-pulse-sweep h-full w-full rounded-[inherit]"
+              style={{
+                background:
+                  'radial-gradient(60% 42% at 50% 0%, rgba(0, 229, 212, 0.24) 0%, rgba(56, 189, 248, 0.10) 48%, transparent 100%)',
+              }}
+            />
+          </div>
+        )}
+
         {/* 窗口顶缘流体极光脉冲光带（#3 新设备接入触发） */}
         {auroraActive && (
           <div
@@ -1048,8 +1180,10 @@ export function MainWindow({
           security={state.security}
           qrOpen={qrOpen}
           auroraActive={auroraActive}
+          refreshingNetwork={refreshingNetwork}
           onToggleQr={() => setQrOpen((v) => !v)}
           onSwitchNetwork={(name) => void handleSwitchNetwork(name)}
+          onRefreshNetwork={handleRefreshNetwork}
           onCopyLink={() => void handleCopyText(state.qrUrl, '房间链接已复制')}
           onUpdateSecurity={(cfg) => void handleUpdateSecurity(cfg)}
           onWarning={(title, desc) => onToast('warning', title, desc)}
@@ -1213,7 +1347,7 @@ export function MainWindow({
                     items={state.items}
                     onToast={onToast}
                     onRefreshPeers={async () => {
-                      const peers = await listPeers();
+                      const peers = await refreshPeers();
                       onStateChange({ ...stateRef.current, peers });
                     }}
                     onSendPulseWave={async (clientId, itemId) => {
@@ -1222,6 +1356,55 @@ export function MainWindow({
                         return true;
                       } catch (err) {
                         onToast('error', '发送光波失败', String(err));
+                        return false;
+                      }
+                    }}
+                    onSendPulseToPeer={async (peerId, itemId) => {
+                      try {
+                        await sendPulseToPeer(peerId, itemId ?? null);
+                        return true;
+                      } catch (err) {
+                        onToast('error', '发送光波失败', String(err));
+                        return false;
+                      }
+                    }}
+                    onSendTextToPeer={async (peerId, content, title) => {
+                      try {
+                        const ev = await sendTextToPeer(peerId, content, title ?? null);
+                        void refreshHistory();
+                        if (ev.status === 'failed') {
+                          onToast('error', '发送消息失败', ev.error || ev.fileName);
+                          return false;
+                        }
+                        onToast('success', '已发送消息到对方电脑');
+                        return true;
+                      } catch (err) {
+                        onToast('error', '发送消息失败', String(err));
+                        return false;
+                      }
+                    }}
+                    onSendFilesToPeer={async (peerId, paths) => {
+                      try {
+                        const events = await sendFilesToPeer(peerId, paths);
+                        const failed = events.filter((ev) => ev.status === 'failed');
+                        void refreshHistory();
+                        if (failed.length > 0) {
+                          const reason = failed
+                            .map((ev) => ev.error || ev.fileName)
+                            .join('；');
+                          onToast(
+                            'error',
+                            `直传失败（${failed.length}/${events.length} 项）`,
+                            reason,
+                          );
+                          return false;
+                        }
+                        if (events.length > 0) {
+                          onToast('success', `已直传 ${events.length} 个文件到对方电脑`);
+                        }
+                        return true;
+                      } catch (err) {
+                        onToast('error', '直传文件失败', String(err));
                         return false;
                       }
                     }}

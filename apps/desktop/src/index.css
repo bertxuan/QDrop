@@ -700,6 +700,61 @@ img {
   animation: qdrop-aurora-border 1.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+/* 跨电脑星轨光波接收涟漪（1.3s 青蓝边框极光脉冲，无遮挡） */
+@keyframes qdrop-peer-pulse-ring {
+  0% {
+    opacity: 0;
+    box-shadow:
+      inset 0 0 0 2px rgba(0, 229, 212, 0.72),
+      inset 0 0 26px rgba(0, 229, 212, 0.24),
+      0 0 0 0 rgba(0, 229, 212, 0.45);
+  }
+  22% {
+    opacity: 1;
+    box-shadow:
+      inset 0 0 0 2.5px rgba(0, 229, 212, 0.92),
+      inset 0 0 38px rgba(56, 189, 248, 0.28),
+      0 0 28px 2px rgba(0, 229, 212, 0.36);
+  }
+  65% {
+    opacity: 0.72;
+    box-shadow:
+      inset 0 0 0 1.5px rgba(13, 110, 255, 0.54),
+      inset 0 0 22px rgba(13, 110, 255, 0.16),
+      0 0 18px 0 rgba(13, 110, 255, 0.18);
+  }
+  100% {
+    opacity: 0;
+    box-shadow:
+      inset 0 0 0 0 rgba(0, 229, 212, 0),
+      inset 0 0 0 rgba(13, 110, 255, 0),
+      0 0 0 0 rgba(13, 110, 255, 0);
+  }
+}
+
+.animate-peer-pulse-ring {
+  animation: qdrop-peer-pulse-ring 1.3s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes qdrop-peer-pulse-sweep {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  26% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+}
+
+.animate-peer-pulse-sweep {
+  animation: qdrop-peer-pulse-sweep 1.3s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @keyframes qdrop-qr-ripple {
   0% {
     opacity: 0.9;
@@ -1202,6 +1257,8 @@ img {
   .animate-bottom-catch-arc,
   .animate-aurora-sweep,
   .animate-aurora-border,
+  .animate-peer-pulse-ring,
+  .animate-peer-pulse-sweep,
   .animate-qr-ripple,
   .animate-connect-pill,
   .animate-wave-front,

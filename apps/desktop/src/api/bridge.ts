@@ -326,6 +326,21 @@ export async function switchNetwork(interfaceName: string): Promise<AppStateSnap
   return mock.snapshot();
 }
 
+export async function refreshNetwork(forceDiscovery = false): Promise<AppStateSnapshot> {
+  if (isTauriEnv()) {
+    return tauriInvoke<AppStateSnapshot>(TAURI_COMMANDS.REFRESH_NETWORK, {
+      forceDiscovery,
+    });
+  }
+  const now = Date.now();
+  mock.state.peers = mock.state.peers.map((p) => ({
+    ...p,
+    lastSeenAt: now - Math.floor(Math.random() * 6_000),
+  }));
+  mock.emitState();
+  return mock.snapshot();
+}
+
 export async function updateSettings(settings: AppSettings): Promise<AppSettings> {
   if (isTauriEnv()) {
     return tauriInvoke<AppSettings>(TAURI_COMMANDS.UPDATE_SETTINGS, { settings });
@@ -596,6 +611,18 @@ export async function listPeers(): Promise<PeerDevice[]> {
   return structuredClone(mock.state.peers);
 }
 
+export async function refreshPeers(): Promise<PeerDevice[]> {
+  if (isTauriEnv()) {
+    return tauriInvoke<PeerDevice[]>(TAURI_COMMANDS.REFRESH_PEERS);
+  }
+  mock.state.peers = mock.state.peers.map((p) => ({
+    ...p,
+    lastSeenAt: Date.now() - Math.floor(Math.random() * 4_000),
+  }));
+  mock.emitState();
+  return structuredClone(mock.state.peers);
+}
+
 export async function sendToPeer(
   peerId: string,
   itemIds: string[],
@@ -633,6 +660,118 @@ export async function sendToPeer(
   return events;
 }
 
+export async function sendTextToPeer(
+  peerId: string,
+  content: string,
+  title?: string | null,
+): Promise<TransferProgressEvent> {
+  if (isTauriEnv()) {
+    return tauriInvoke<TransferProgressEvent>(TAURI_COMMANDS.SEND_TEXT_TO_PEER, {
+      peerId,
+      content,
+      title: title ?? null,
+    });
+  }
+  const peer = mock.state.peers.find((p) => p.id === peerId);
+  const byteSize = Math.max(1, new TextEncoder().encode(content).length);
+  const displayTitle =
+    title?.trim() ||
+    content.replace(/\s+/g, ' ').trim().slice(0, 28) ||
+    '文本消息';
+  const ev: TransferProgressEvent = {
+    transferId: uid('tr'),
+    itemId: null,
+    fileName: displayTitle,
+    direction: 'peerSend',
+    status: 'completed',
+    bytesTransferred: byteSize,
+    totalBytes: byteSize,
+    speedBytesPerSec: Math.max(64_000, byteSize * 20),
+    progressPercent: 100,
+    etaSecs: 0,
+    clientId: peerId,
+    deviceName: peer?.name ?? '局域网节点',
+    error: null,
+    updatedAt: Date.now(),
+  };
+  mock.history.unshift({
+    id: uid('hist'),
+    itemId: null,
+    kind: isUrlText(content.trim()) ? 'link' : 'text',
+    direction: 'peerSend',
+    title: displayTitle,
+    fileName: null,
+    localPath: null,
+    textPreview: content.slice(0, 80),
+    sizeBytes: byteSize,
+    durationMs: 12,
+    avgSpeedBytesPerSec: ev.speedBytesPerSec,
+    peerDevice: peer?.name ?? '局域网节点',
+    sha256: null,
+    status: 'completed',
+    error: null,
+    createdAt: Date.now(),
+  });
+  mock.emitWs({ type: 'transferProgress', payload: ev });
+  return ev;
+}
+
+export async function sendFilesToPeer(
+  peerId: string,
+  paths: string[],
+): Promise<TransferProgressEvent[]> {
+  if (isTauriEnv()) {
+    return tauriInvoke<TransferProgressEvent[]>(TAURI_COMMANDS.SEND_FILES_TO_PEER, {
+      peerId,
+      paths,
+    });
+  }
+  const peer = mock.state.peers.find((p) => p.id === peerId);
+  const events: TransferProgressEvent[] = paths.map((p) => {
+    const fileName = p.split(/[/\\]/).pop() || p;
+    const total = 1_024_000 + Math.floor(Math.random() * 6_000_000);
+    const ev: TransferProgressEvent = {
+      transferId: uid('tr'),
+      itemId: null,
+      fileName,
+      direction: 'peerSend',
+      status: 'completed',
+      bytesTransferred: total,
+      totalBytes: total,
+      speedBytesPerSec: 36_800_000,
+      progressPercent: 100,
+      etaSecs: 0,
+      clientId: peerId,
+      deviceName: peer?.name ?? '局域网节点',
+      error: null,
+      updatedAt: Date.now(),
+    };
+    mock.history.unshift({
+      id: uid('hist'),
+      itemId: null,
+      kind: guessItemKind(fileName),
+      direction: 'peerSend',
+      title: fileName,
+      fileName,
+      localPath: p,
+      textPreview: null,
+      sizeBytes: total,
+      durationMs: 95,
+      avgSpeedBytesPerSec: ev.speedBytesPerSec,
+      peerDevice: peer?.name ?? '局域网节点',
+      sha256: null,
+      status: 'completed',
+      error: null,
+      createdAt: Date.now(),
+    });
+    return ev;
+  });
+  for (const ev of events) {
+    mock.emitWs({ type: 'transferProgress', payload: ev });
+  }
+  return events;
+}
+
 export async function sendPulseWave(
   clientId: string | null,
   itemId?: string | null,
@@ -655,6 +794,44 @@ export async function sendPulseWave(
     sentAt: Date.now(),
   };
   mock.emitWs({ type: 'pulseWave', payload });
+  return payload;
+}
+
+export async function sendPulseToPeer(
+  peerId: string,
+  itemId?: string | null,
+): Promise<PulseWavePayload> {
+  if (isTauriEnv()) {
+    return tauriInvoke<PulseWavePayload>(TAURI_COMMANDS.SEND_PULSE_TO_PEER, {
+      peerId,
+      itemId: itemId ?? null,
+    });
+  }
+  const resolvedItemId = itemId ?? null;
+  const matched = resolvedItemId
+    ? mock.state.items.find((it) => it.id === resolvedItemId)
+    : undefined;
+  const peer = mock.state.peers.find((p) => p.id === peerId);
+  const payload: PulseWavePayload = {
+    targetClientId: peerId,
+    senderName: mock.state.settings.deviceName,
+    itemId: resolvedItemId,
+    itemTitle: matched ? (matched.fileMeta?.fileName ?? matched.title) : null,
+    sentAt: Date.now(),
+  };
+  // 浏览器预览模式模拟对端回传一记跨电脑星轨光波，便于闭环验证主窗/灵动岛动效
+  window.setTimeout(() => {
+    mock.emitWs({
+      type: 'pulseWave',
+      payload: {
+        targetClientId: 'host',
+        senderName: peer?.name ?? '局域网电脑',
+        itemId: resolvedItemId,
+        itemTitle: payload.itemTitle,
+        sentAt: Date.now(),
+      },
+    });
+  }, 650);
   return payload;
 }
 

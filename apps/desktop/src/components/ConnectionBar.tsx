@@ -30,8 +30,10 @@ interface ConnectionBarProps {
   security: RoomSecurityConfig;
   qrOpen: boolean;
   auroraActive?: boolean;
+  refreshingNetwork?: boolean;
   onToggleQr: () => void;
   onSwitchNetwork: (interfaceName: string) => void;
+  onRefreshNetwork: (silent?: boolean) => Promise<void> | void;
   onCopyLink: () => void;
   onUpdateSecurity: (next: RoomSecurityConfig) => void;
   onWarning?: (title: string, description?: string) => void;
@@ -52,8 +54,10 @@ export function ConnectionBar({
   security,
   qrOpen,
   auroraActive = false,
+  refreshingNetwork = false,
   onToggleQr,
   onSwitchNetwork,
+  onRefreshNetwork,
   onCopyLink,
   onUpdateSecurity,
   onWarning,
@@ -178,7 +182,15 @@ export function ConnectionBar({
         <div ref={menuRef} className="relative min-w-0 flex-1">
           <button
             type="button"
-            onClick={() => setNetMenuOpen((v) => !v)}
+            onClick={() => {
+              setNetMenuOpen((v) => {
+                const next = !v;
+                if (next) {
+                  void onRefreshNetwork(true);
+                }
+                return next;
+              });
+            }}
             className="glass-card flex h-8.5 w-full items-center gap-2 rounded-full px-3 text-left transition-all duration-150 hover:bg-[var(--bg-surface-hover)] active:scale-[0.985]"
             title="切换访问网络"
           >
@@ -222,11 +234,30 @@ export function ConnectionBar({
                 className="mb-1 border-b px-2.5 pt-1.5 pb-2"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
-                <div
-                  className="text-[12px] font-semibold"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  切换访问网络
+                <div className="flex items-center justify-between gap-2">
+                  <div
+                    className="text-[12px] font-semibold"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    切换访问网络
+                  </div>
+                  <button
+                    type="button"
+                    disabled={refreshingNetwork}
+                    onClick={() => void onRefreshNetwork(false)}
+                    className="flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition hover:bg-[var(--bg-inset)] active:scale-95 disabled:opacity-60"
+                    style={{
+                      color: 'var(--text-brand)',
+                      background: 'var(--brand-gradient-soft)',
+                    }}
+                    title="重新扫描本机网卡与局域网节点"
+                    aria-label="刷新网络列表"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${refreshingNetwork ? 'animate-spin' : ''}`}
+                    />
+                    <span>刷新</span>
+                  </button>
                 </div>
                 <div
                   className="mt-0.5 text-[10.5px] leading-snug"

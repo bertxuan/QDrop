@@ -106,6 +106,19 @@ pub fn switch_network(
         .map_err(|e| e.to_string())
 }
 
+// 7b. refresh_network（放进 spawn_blocking 主动重新枚举网卡，仅 bind_ip 变更或显式要求时才重启 mDNS）
+#[tauri::command]
+pub async fn refresh_network(
+    engine: State<'_, QDropEngine>,
+    force_discovery: Option<bool>,
+) -> Result<AppStateSnapshot, String> {
+    let eng = engine.inner().clone();
+    let force = force_discovery.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || eng.refresh_network(force))
+        .await
+        .map_err(|e| format!("刷新网络任务失败: {}", e))
+}
+
 /// 8. 更新应用偏好设置；若热键变更则先原子切换并在持久化失败时回滚旧热键，随后同步悬浮窗停靠边与原生窗口主题。
 #[tauri::command]
 pub fn update_settings(
@@ -588,6 +601,15 @@ pub fn list_peers(engine: State<'_, QDropEngine>) -> Result<Vec<PeerDevice>, Str
     Ok(engine.list_peers())
 }
 
+// 20b. refresh_peers（重启 mDNS 主动探测并返回最新在线电脑节点）
+#[tauri::command]
+pub async fn refresh_peers(engine: State<'_, QDropEngine>) -> Result<Vec<PeerDevice>, String> {
+    let eng = engine.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || eng.refresh_peers())
+        .await
+        .map_err(|e| format!("刷新局域网节点任务失败: {}", e))
+}
+
 // 21. send_to_peer
 #[tauri::command]
 pub async fn send_to_peer(
@@ -597,6 +619,47 @@ pub async fn send_to_peer(
 ) -> Result<Vec<TransferProgressEvent>, String> {
     engine
         .send_to_peer(&peer_id, item_ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// 21b. send_text_to_peer（直发文本给同局域网桌面端，不污染本端房间）
+#[tauri::command]
+pub async fn send_text_to_peer(
+    engine: State<'_, QDropEngine>,
+    peer_id: String,
+    content: String,
+    title: Option<String>,
+) -> Result<TransferProgressEvent, String> {
+    engine
+        .send_text_to_peer(&peer_id, content, title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// 21c. send_files_to_peer（直传本地文件给同局域网桌面端，不污染本端房间）
+#[tauri::command]
+pub async fn send_files_to_peer(
+    engine: State<'_, QDropEngine>,
+    peer_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<TransferProgressEvent>, String> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    engine
+        .send_files_to_peer(&peer_id, path_bufs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// 21d. send_pulse_to_peer（向同局域网桌面端发送跨电脑星轨光波）
+#[tauri::command]
+pub async fn send_pulse_to_peer(
+    engine: State<'_, QDropEngine>,
+    peer_id: String,
+    item_id: Option<String>,
+) -> Result<PulseWavePayload, String> {
+    engine
+        .send_pulse_to_peer(&peer_id, item_id)
         .await
         .map_err(|e| e.to_string())
 }
