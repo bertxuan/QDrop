@@ -731,7 +731,7 @@ export function RoomFeed({
   return (
     <div
       ref={feedRef}
-      className="mx-auto w-full min-w-0 max-w-[680px] overflow-x-clip px-4 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:max-w-none lg:overflow-x-visible lg:px-0 lg:pb-8"
+      className="mx-auto flex w-full min-w-0 max-w-[680px] flex-1 flex-col overflow-x-clip px-4 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:min-h-[calc(100dvh-176px)] lg:max-w-none lg:overflow-x-visible lg:px-0 lg:pb-8"
       onDragOver={isMobile ? undefined : handleDragOver}
       onDragLeave={isMobile ? undefined : handleDragLeave}
       onDrop={isMobile ? undefined : handleDrop}

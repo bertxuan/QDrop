@@ -4,12 +4,14 @@ import { triggerHaptic } from '../lib/format';
 
 interface BottomDockProps {
   disabled: boolean;
+  hideOnShortHeight?: boolean;
   onSelectFiles: (files: FileList) => void;
   onOpenTextComposer: () => void;
 }
 
 export function BottomDock({
   disabled,
+  hideOnShortHeight = false,
   onSelectFiles,
   onOpenTextComposer,
 }: BottomDockProps) {
@@ -33,7 +35,9 @@ export function BottomDock({
 
   return (
     <nav
-      className="pb-safe fixed inset-x-0 bottom-0 z-30 pointer-events-none lg:hidden"
+      className={`pb-safe fixed inset-x-0 bottom-0 z-30 pointer-events-none lg:hidden ${
+        hideOnShortHeight ? 'max-lg:[@media(max-height:500px)]:hidden' : ''
+      }`}
       style={{ background: 'var(--dock-fade)' }}
       aria-label="快捷投送操作栏"
     >

@@ -358,7 +358,7 @@ export function TabSwitcher({
   const collabActive = visualIndex === 1;
 
   return (
-    <div className="mx-auto w-full max-w-[680px] px-4 pt-1 pb-2.5 lg:mx-0 lg:max-w-none lg:px-0 lg:pt-0">
+    <div className="mx-auto w-full shrink-0 max-w-[680px] px-4 pt-1 pb-2.5 lg:mx-0 lg:max-w-none lg:px-0 lg:pt-0">
       <div
         ref={trackRef}
         onTouchStart={() => unlockAudioContext()}
@@ -400,7 +400,7 @@ export function TabSwitcher({
           aria-selected={activeTab === 'live'}
           tabIndex={activeTab === 'live' ? 0 : -1}
           onClick={() => select('live')}
-          className="pressable relative z-10 flex h-9.5 w-full min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-full px-4 text-[13px] font-semibold whitespace-nowrap transition-colors"
+          className="pressable relative z-10 flex h-9.5 w-full min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-full px-4 text-[13px] leading-none font-semibold whitespace-nowrap transition-colors"
           style={{
             color: liveActive ? '#FFFFFF' : 'var(--text-secondary)',
           }}
@@ -408,7 +408,7 @@ export function TabSwitcher({
           <Sparkles className="h-3.5 w-3.5 shrink-0" />
           <span>房间流</span>
           <span
-            className="font-mono-num shrink-0 rounded-full px-1.5 py-0.25 text-[10px] font-semibold"
+            className="font-mono-num inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
             style={{
               background: liveActive
                 ? 'rgba(255, 255, 255, 0.24)'
@@ -429,7 +429,7 @@ export function TabSwitcher({
           aria-selected={activeTab === 'collab'}
           tabIndex={activeTab === 'collab' ? 0 : -1}
           onClick={() => select('collab')}
-          className="pressable relative z-10 flex h-9.5 w-full min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-full px-4 text-[13px] font-semibold whitespace-nowrap transition-colors"
+          className="pressable relative z-10 flex h-9.5 w-full min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-full px-4 text-[13px] leading-none font-semibold whitespace-nowrap transition-colors"
           style={{
             color: collabActive ? '#FFFFFF' : 'var(--text-secondary)',
           }}

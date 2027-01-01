@@ -282,6 +282,33 @@ export function App() {
     void bootstrapSession();
   }, [bootstrapSession]);
 
+  // sessionReady 后空闲预加载 CollabEditor 分片，避免首次切 Tab 延迟与高度塌陷
+  useEffect(() => {
+    if (!sessionReady) return;
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const preload = () => {
+      void import('./components/CollabEditor').catch(() => {});
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      idleId = win.requestIdleCallback(preload, { timeout: 1500 });
+    } else {
+      timerId = window.setTimeout(preload, 300);
+    }
+    return () => {
+      if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [sessionReady]);
+
   // WebSocket 实时事件
   const handleSnapshot = useCallback((payload: RoomSnapshotPayload) => {
     clearTransfers();
@@ -793,45 +820,77 @@ export function App() {
               onClearFailed={uploadQueue.clearFailed}
             />
 
-            {activeTab === 'live' ? (
-              <RoomFeed
-                items={items}
-                readOnly={readOnly}
-                loading={bootLoading}
-                highlightedItemId={highlightedItemId}
-                onDelete={handleFeedDelete}
-                onOpenImage={handleFeedOpenImage}
-                onFilesDrop={handleFeedFilesDrop}
-                onToast={pushToast}
-              />
-            ) : (
-              <LazyErrorBoundary
-                label="实时协作"
-                variant="inline"
-                onClose={() => setActiveTab('live')}
-              >
-                <Suspense fallback={null}>
-                  <CollabEditor
-                    doc={collab}
-                    clientId={clientId}
-                    deviceName={deviceName}
-                    readOnly={readOnly}
-                    onDocSynced={setCollab}
-                    onFilesPaste={(files) => uploadQueue.enqueueFiles(files)}
-                    onPinRequired={lockForPin}
-                    onToast={pushToast}
-                  />
-                </Suspense>
-              </LazyErrorBoundary>
-            )}
+            <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col lg:block">
+              {activeTab === 'live' ? (
+                <RoomFeed
+                  items={items}
+                  readOnly={readOnly}
+                  loading={bootLoading}
+                  highlightedItemId={highlightedItemId}
+                  onDelete={handleFeedDelete}
+                  onOpenImage={handleFeedOpenImage}
+                  onFilesDrop={handleFeedFilesDrop}
+                  onToast={pushToast}
+                />
+              ) : (
+                <LazyErrorBoundary
+                  label="实时协作"
+                  variant="inline"
+                  onClose={() => setActiveTab('live')}
+                >
+                  <Suspense
+                    fallback={
+                      <section
+                        aria-busy="true"
+                        className="mx-auto flex min-h-0 w-full min-w-0 max-w-[680px] flex-1 flex-col px-4 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] max-lg:[@media(max-height:500px)]:pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:h-[calc(100dvh-176px)] lg:min-h-[520px] lg:max-h-[760px] lg:max-w-none lg:px-0 lg:pb-8"
+                      >
+                        <div className="glass-card flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px]">
+                          <div
+                            className="flex shrink-0 items-center justify-between border-b px-3.5 py-2.5"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            <div
+                              className="h-4 w-16 animate-pulse rounded-full"
+                              style={{ background: 'var(--bg-inset)' }}
+                            />
+                            <div
+                              className="h-6 w-28 animate-pulse rounded-full"
+                              style={{ background: 'var(--bg-inset)' }}
+                            />
+                          </div>
+                          <div className="flex-1 p-4">
+                            <div
+                              className="h-full w-full animate-pulse rounded-[14px]"
+                              style={{ background: 'var(--bg-inset)', opacity: 0.45 }}
+                            />
+                          </div>
+                        </div>
+                      </section>
+                    }
+                  >
+                    <CollabEditor
+                      doc={collab}
+                      clientId={clientId}
+                      deviceName={deviceName}
+                      readOnly={readOnly}
+                      onDocSynced={setCollab}
+                      onFilesPaste={(files) => uploadQueue.enqueueFiles(files)}
+                      onPinRequired={lockForPin}
+                      onToast={pushToast}
+                    />
+                  </Suspense>
+                </LazyErrorBoundary>
+              )}
+            </div>
           </div>
         </main>
       )}
 
-      {/* 底部拇指热区 4 入口 Dock */}
+      {/* 底部拇指热区 4 入口 Dock（矮视口横屏/软键盘态协作页自动隐去，避免压住编辑器） */}
       {sessionReady && !pinRequired && !authError && (
         <BottomDock
           disabled={readOnly}
+          hideOnShortHeight={activeTab === 'collab'}
           onSelectFiles={(files) => {
             uploadQueue.enqueueFiles(files);
             setActiveTab('live');

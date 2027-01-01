@@ -686,11 +686,11 @@ export function CollabEditor({
   const lineCount = text ? text.split('\n').length : 0;
 
   return (
-    <section className="mx-auto flex w-full min-w-0 max-w-[680px] flex-1 flex-col px-4 pb-28 lg:mx-0 lg:max-w-none lg:px-0 lg:pb-8">
+    <section className="mx-auto flex min-h-0 w-full min-w-0 max-w-[680px] flex-1 flex-col px-4 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] max-lg:[@media(max-height:500px)]:pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] lg:mx-0 lg:h-[calc(100dvh-176px)] lg:min-h-[520px] lg:max-h-[760px] lg:max-w-none lg:px-0 lg:pb-8">
       {/* 409 版本冲突平滑提示条 */}
       {conflictDoc && (
         <div
-          className="animate-fade-up mb-3 flex flex-col gap-2.5 rounded-[18px] p-3.5"
+          className="animate-fade-up mb-3 flex shrink-0 flex-col gap-2.5 rounded-[18px] p-3.5 max-lg:[@media(max-height:500px)]:mb-2 max-lg:[@media(max-height:500px)]:gap-1.5 max-lg:[@media(max-height:500px)]:p-2.5"
           style={{
             background: 'var(--status-warning-bg)',
             border: '1px solid rgba(245, 176, 65, 0.34)',
@@ -735,10 +735,10 @@ export function CollabEditor({
       )}
 
       {/* 协作卡片容器 */}
-      <div className="glass-card flex min-h-[380px] flex-1 flex-col overflow-hidden rounded-[22px] lg:min-h-[520px]">
+      <div className="glass-card flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px]">
         {/* 顶工具栏 */}
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 text-[12px]">
@@ -851,16 +851,15 @@ export function CollabEditor({
               : '在这里输入或粘贴共享笔记、命令、临时文本…\n所有已连接设备将毫秒级双向同步。'
           }
           spellCheck={false}
-          className="w-full flex-1 resize-none border-0 bg-transparent px-4 py-3.5 text-[16px] leading-relaxed outline-none placeholder:opacity-50"
+          className="min-h-0 w-full flex-1 resize-none overflow-y-auto border-0 bg-transparent px-4 py-3.5 text-[16px] leading-relaxed outline-none placeholder:opacity-50"
           style={{
-            minHeight: '300px',
             color: 'var(--text-primary)',
           }}
         />
 
         {/* 底状态栏 */}
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-[11px]"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-[11px]"
           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-tertiary)' }}
         >
           <span className="font-mono-num">
