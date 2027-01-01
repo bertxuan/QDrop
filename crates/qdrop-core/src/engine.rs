@@ -3,7 +3,7 @@
 //! 桌面端 `apps/desktop/src-tauri` 与命令行 `crates/qdrop-cli` 只需持有
 //! 一个 `QDropEngine` 实例并订阅 `CoreEvent` 即可驱动全部能力。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,10 +35,15 @@ use crate::types::{
 use crate::{QDropError, CORE_VERSION};
 
 const MAX_FOLDER_FILES: usize = 500;
+const MAX_VISITED_DIRS: usize = 5000;
 const PIN_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_PIN_SESSIONS: usize = 128;
 const PIN_MAX_FAILS: u32 = 5;
 const PIN_LOCK_DURATION: Duration = Duration::from_secs(60);
+const PEER_PULSE_WINDOW: Duration = Duration::from_secs(10);
+const PEER_PULSE_MAX_PER_WINDOW: usize = 12;
+const MAX_TRACKED_IPS: usize = 1024;
+const PEER_PULSE_GC_INTERVAL: Duration = Duration::from_secs(1);
 const IGNORED_DIR_NAMES: &[&str] = &[".git", "node_modules", "target"];
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 pub(crate) const THUMB_WIDTH_BUCKETS: &[u32] = &[320, 480, 720, 1024, 1440];
@@ -225,6 +230,70 @@ impl PinRateLimiter {
     }
 }
 
+/// 局域网对端「星轨光波」轻量滑动窗口限流器（按 IP，10 秒最多 12 次，硬容量上限 1024 且 GC 节流）。
+struct PeerPulseRateLimiter {
+    hits: HashMap<String, VecDeque<Instant>>,
+    last_gc: Instant,
+}
+
+impl Default for PeerPulseRateLimiter {
+    fn default() -> Self {
+        Self {
+            hits: HashMap::new(),
+            last_gc: Instant::now(),
+        }
+    }
+}
+
+impl PeerPulseRateLimiter {
+    fn check_and_record(&mut self, ip: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        if now.duration_since(self.last_gc) >= PEER_PULSE_GC_INTERVAL
+            || self.hits.len() >= MAX_TRACKED_IPS
+        {
+            self.hits.retain(|_, q| {
+                q.back()
+                    .map(|ts| now.duration_since(*ts) < PEER_PULSE_WINDOW)
+                    .unwrap_or(false)
+            });
+            self.last_gc = now;
+        }
+        if !self.hits.contains_key(ip) && self.hits.len() >= MAX_TRACKED_IPS {
+            // 清理后仍满时淘汰最旧最近命中时间对应的 IP，严格保证表容量 <= MAX_TRACKED_IPS
+            let oldest_ip = self
+                .hits
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = oldest_ip {
+                self.hits.remove(&evict_key);
+            }
+        }
+        let queue = self.hits.entry(ip.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) >= PEER_PULSE_WINDOW {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= PEER_PULSE_MAX_PER_WINDOW {
+            let retry_after = queue
+                .front()
+                .map(|oldest| {
+                    PEER_PULSE_WINDOW
+                        .saturating_sub(now.duration_since(*oldest))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or(1);
+            return Err(retry_after);
+        }
+        queue.push_back(now);
+        Ok(())
+    }
+}
+
 /// 核心引擎对外广播事件（供 Tauri `desktop-shell` 映射到 `qdrop://*`）。
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
@@ -282,6 +351,7 @@ impl MutableState {
 /// 引擎共享内部状态。
 ///
 /// 锁边界约束：`state` 读写锁仅用于极短内存更新，严禁跨越 `.await`、磁盘 I/O 或网络调用持有；
+/// `network_control_lock` 严格串行化网卡切换、网络刷新、节点重探与 mDNS 重启（锁序：`network_control_lock` -> `state` -> `discovery`）；
 /// `auth_epoch_tx` 通过 `watch` 通道将安全策略变更即时推送至所有存活 WebSocket 任务，避免轮询开销。
 struct EngineInner {
     started_at: Instant,
@@ -289,6 +359,7 @@ struct EngineInner {
     host_pin_session: String,
     ephemeral: bool,
     storage: AppStorage,
+    network_control_lock: Mutex<()>,
     discovery: RwLock<DiscoveryService>,
     server_task: RwLock<Option<JoinHandle<()>>>,
     ttl_started: AtomicBool,
@@ -296,6 +367,7 @@ struct EngineInner {
     auth_epoch: AtomicU64,
     auth_epoch_tx: watch::Sender<u64>,
     pin_limiter: Mutex<PinRateLimiter>,
+    peer_pulse_limiter: Mutex<PeerPulseRateLimiter>,
     thumb_semaphore: Arc<tokio::sync::Semaphore>,
     thumb_inflight: Mutex<HashMap<ThumbCacheKey, Arc<ThumbFlightSlot>>>,
     ws_tx: broadcast::Sender<WsServerEvent>,
@@ -396,6 +468,7 @@ impl QDropEngine {
             host_pin_session,
             ephemeral,
             storage: store,
+            network_control_lock: Mutex::new(()),
             discovery: RwLock::new(DiscoveryService::disabled(room_id)),
             server_task: RwLock::new(None),
             ttl_started: AtomicBool::new(false),
@@ -403,6 +476,7 @@ impl QDropEngine {
             auth_epoch: AtomicU64::new(0),
             auth_epoch_tx,
             pin_limiter: Mutex::new(PinRateLimiter::default()),
+            peer_pulse_limiter: Mutex::new(PeerPulseRateLimiter::default()),
             thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(thumb_concurrency)),
             thumb_inflight: Mutex::new(HashMap::new()),
             ws_tx,
@@ -481,52 +555,59 @@ impl QDropEngine {
             .map_err(|e| QDropError::Internal(format!("绑定端口 {} 失败: {}", port, e)))?;
         let actual_port = listener.local_addr()?.port();
 
-        // 停止旧服务任务（若有）
-        self.stop_server_task();
+        let (bind_ip, snap) = {
+            let net_guard = self.lock_network_control();
+            // 在网络控制锁内统一停止旧服务任务、更新状态、重启 mDNS 并写入新句柄，杜绝启停交错竞态
+            self.stop_server_task();
 
-        let bind_ip = {
-            let mut st = self.write_state();
-            let mut ifaces = network::list_interfaces(Some(&st.bind_ip));
-            if !ifaces.iter().any(|i| i.ip == st.bind_ip) {
-                st.bind_ip = network::recommended_ip(&ifaces);
+            let bind_ip = {
+                let mut st = self.write_state();
+                let mut ifaces = network::list_interfaces(Some(&st.bind_ip));
+                if !ifaces.iter().any(|i| i.ip == st.bind_ip) {
+                    st.bind_ip = network::recommended_ip(&ifaces);
+                }
+                network::mark_active(&mut ifaces, &st.bind_ip);
+                st.interfaces = ifaces;
+                st.port = actual_port;
+                st.server_running = true;
+                st.bind_ip.clone()
+            };
+
+            let router = self.build_router();
+            let handle = tokio::spawn(async move {
+                let svc = router.into_make_service_with_connect_info::<SocketAddr>();
+                if let Err(err) = axum::serve(listener, svc).await {
+                    tracing::error!("QDrop HTTP 服务异常退出: {}", err);
+                }
+            });
+
+            if let Ok(mut task_slot) = self.inner.server_task.write() {
+                *task_slot = Some(handle);
             }
-            network::mark_active(&mut ifaces, &st.bind_ip);
-            st.interfaces = ifaces;
-            st.port = actual_port;
-            st.server_running = true;
-            st.bind_ip.clone()
+
+            // 重启 mDNS 广播与发现（容错降级，且保留已发现节点缓存）
+            self.restart_discovery_locked(bind_ip.clone(), actual_port, &net_guard);
+            let snap = self.snapshot();
+            (bind_ip, snap)
         };
 
-        let router = self.build_router();
-        let handle = tokio::spawn(async move {
-            let svc = router.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(err) = axum::serve(listener, svc).await {
-                tracing::error!("QDrop HTTP 服务异常退出: {}", err);
-            }
-        });
-
-        if let Ok(mut task_slot) = self.inner.server_task.write() {
-            *task_slot = Some(handle);
-        }
-
-        // 重启 mDNS 广播与发现（容错降级）
-        self.restart_discovery(bind_ip.clone(), actual_port);
-
         tracing::info!("QDrop 核心服务已启动: http://{}:{}", bind_ip, actual_port);
-        let snap = self.snapshot();
         self.emit_core(CoreEvent::StateChanged(snap.clone()));
         Ok(snap)
     }
 
     /// 停止 HTTP 服务（保留内存房间与监听器，可随时重启）。
     pub fn stop_server(&self) {
-        self.stop_server_task();
         {
-            let mut st = self.write_state();
-            st.server_running = false;
-        }
-        if let Ok(d) = self.inner.discovery.read() {
-            d.shutdown();
+            let _net_guard = self.lock_network_control();
+            self.stop_server_task();
+            {
+                let mut st = self.write_state();
+                st.server_running = false;
+            }
+            if let Ok(d) = self.inner.discovery.read() {
+                d.shutdown();
+            }
         }
         self.emit_state_changed();
     }
@@ -544,20 +625,46 @@ impl QDropEngine {
         }
     }
 
-    fn restart_discovery(&self, bind_ip: String, port: u16) {
-        if let Ok(old) = self.inner.discovery.read() {
+    /// 获取网络控制串行化互斥锁（绝不可在持有 `state` 锁时调用）。
+    fn lock_network_control(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner
+            .network_control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 在调用方已持有 `network_control_lock` 且**未**持有 `state` 锁的前提下重启 mDNS 服务，
+    /// 并在替换前快照保留既有已发现节点缓存，防止雷达瞬间变空或直传找不到节点。
+    fn restart_discovery_locked(
+        &self,
+        bind_ip: String,
+        port: u16,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) {
+        let old_disc = self.inner.discovery.read().ok().map(|d| d.clone());
+        let old_peers = if let Some(old) = old_disc {
+            let peers = old.list_peers();
             old.shutdown();
-        }
+            peers
+        } else {
+            Vec::new()
+        };
+
         let dev_name = self.settings().device_name;
         let eng = self.clone();
-        let new_disc = DiscoveryService::start(
+        let eng_changed = self.clone();
+        let new_disc = DiscoveryService::start_with_peers(
             self.inner.room_id.clone(),
             dev_name,
             bind_ip,
             port,
+            old_peers,
             Arc::new(move |peer| {
                 eng.broadcast_ws(WsServerEvent::PeerDiscovered(peer));
                 eng.emit_state_changed();
+            }),
+            Arc::new(move || {
+                eng_changed.emit_state_changed();
             }),
         );
         if let Ok(mut slot) = self.inner.discovery.write() {
@@ -565,7 +672,7 @@ impl QDropEngine {
         }
     }
 
-    /// 启动后台 TTL 过期清理循环（通过 `AtomicBool::compare_exchange` 单飞保护，服务重启不重复拉起任务）。
+    /// 启动后台 TTL 过期清理与被动网络切换检测循环（通过 `AtomicBool::compare_exchange` 单飞保护，服务重启不重复拉起任务）。
     fn start_ttl_task(&self) {
         if self
             .inner
@@ -578,9 +685,15 @@ impl QDropEngine {
         let eng = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 eng.purge_expired_items();
+                let eng_bg = eng.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    eng_bg.refresh_network_if_changed();
+                })
+                .await;
             }
         });
     }
@@ -833,8 +946,15 @@ impl QDropEngine {
     ) -> Result<Vec<RoomItem>, QDropError> {
         let mut collected: Vec<PathBuf> = Vec::new();
         let mut truncated = false;
+        let mut visited_dirs = 0usize;
         for path in paths {
-            if collect_files_from_path(&path, &mut collected, MAX_FOLDER_FILES) {
+            if collect_files_from_path_inner(
+                &path,
+                &mut collected,
+                MAX_FOLDER_FILES,
+                &mut visited_dirs,
+                MAX_VISITED_DIRS,
+            ) {
                 truncated = true;
                 break;
             }
@@ -844,7 +964,10 @@ impl QDropEngine {
             self.emit_toast(
                 ToastLevel::Warning,
                 "目录文件过多已截断",
-                Some(format!("单次最多添加 {} 个文件，其余已跳过", MAX_FOLDER_FILES)),
+                Some(format!(
+                    "单次最多添加 {} 个文件（最多扫描 {} 个目录），其余已跳过",
+                    MAX_FOLDER_FILES, MAX_VISITED_DIRS
+                )),
             );
         }
 
@@ -1616,38 +1739,137 @@ impl QDropEngine {
         }
     }
 
+    pub(crate) fn check_peer_pulse_rate_limit(&self, ip: &str) -> Result<(), u64> {
+        let mut lim = self
+            .inner
+            .peer_pulse_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lim.check_and_record(ip)
+    }
+
     pub fn list_interfaces(&self) -> Vec<NetworkInterfaceInfo> {
         let active_ip = self.read_state().bind_ip.clone();
         network::list_interfaces(Some(&active_ip))
     }
 
+    /// 重新枚举本机可用网卡，按需更新状态并重启 mDNS（无变化且非强制时零写锁、零事件、零 Toast）。
+    pub fn refresh_network(&self, force_discovery_restart: bool) -> AppStateSnapshot {
+        let (_, snap) = self.refresh_network_inner(force_discovery_restart, false);
+        snap.unwrap_or_else(|| self.snapshot())
+    }
+
+    /// 被动检测网络变化：仅在网卡列表或当前 `bind_ip` 发生实际变化时更新状态、重启 mDNS 并发送 Toast。
+    pub fn refresh_network_if_changed(&self) -> bool {
+        let (changed, _) = self.refresh_network_inner(false, true);
+        changed
+    }
+
+    fn refresh_network_inner(
+        &self,
+        force_discovery_restart: bool,
+        emit_auto_switch_toast: bool,
+    ) -> (bool, Option<AppStateSnapshot>) {
+        let (list_changed, bind_changed, next_ip, port) = {
+            let net_guard = self.lock_network_control();
+            let mut ifaces = network::list_interfaces(None);
+
+            let (list_changed, current_bind_ip, preferred_interface) = {
+                let st = self.read_state();
+                let changed = st.interfaces.len() != ifaces.len()
+                    || st
+                        .interfaces
+                        .iter()
+                        .zip(ifaces.iter())
+                        .any(|(a, b)| a.name != b.name || a.ip != b.ip);
+                (
+                    changed,
+                    st.bind_ip.clone(),
+                    st.settings.preferred_interface.clone(),
+                )
+            };
+
+            let keep_current = current_bind_ip != "127.0.0.1"
+                && ifaces.iter().any(|i| i.ip == current_bind_ip);
+            let next_ip = if keep_current {
+                current_bind_ip.clone()
+            } else {
+                preferred_interface
+                    .as_deref()
+                    .and_then(|pref| {
+                        ifaces
+                            .iter()
+                            .find(|i| i.name == pref || i.ip == pref)
+                            .map(|i| i.ip.clone())
+                    })
+                    .unwrap_or_else(|| network::recommended_ip(&ifaces))
+            };
+
+            let bind_changed = next_ip != current_bind_ip;
+            if !list_changed && !bind_changed && !force_discovery_restart {
+                return (false, None);
+            }
+
+            network::mark_active(&mut ifaces, &next_ip);
+            let (port, running) = {
+                let mut st = self.write_state();
+                st.interfaces = ifaces;
+                st.bind_ip = next_ip.clone();
+                (st.port, st.server_running)
+            };
+
+            if running && (bind_changed || force_discovery_restart) {
+                self.restart_discovery_locked(next_ip.clone(), port, &net_guard);
+            }
+            (list_changed, bind_changed, next_ip, port)
+        };
+
+        let snap = self.snapshot();
+        self.emit_core(CoreEvent::StateChanged(snap.clone()));
+
+        if emit_auto_switch_toast && bind_changed {
+            self.emit_toast(
+                ToastLevel::Info,
+                "检测到网络切换",
+                Some(format!("已自动更新访问地址为 http://{}:{}", next_ip, port)),
+            );
+        }
+
+        (list_changed || bind_changed, Some(snap))
+    }
+
     /// 切换绑定网卡并更新访问地址、二维码与 mDNS 广播。
     pub fn switch_network(&self, interface_name_or_ip: &str) -> Result<AppStateSnapshot, QDropError> {
-        let mut ifaces = network::list_interfaces(None);
-        let target = ifaces
-            .iter()
-            .find(|i| i.name == interface_name_or_ip || i.ip == interface_name_or_ip)
-            .cloned()
-            .ok_or_else(|| {
-                QDropError::NotFound(format!("未找到网卡: {}", interface_name_or_ip))
-            })?;
+        let new_settings = {
+            let net_guard = self.lock_network_control();
+            let mut ifaces = network::list_interfaces(None);
+            let target = ifaces
+                .iter()
+                .find(|i| i.name == interface_name_or_ip || i.ip == interface_name_or_ip)
+                .cloned()
+                .ok_or_else(|| {
+                    QDropError::NotFound(format!("未找到网卡: {}", interface_name_or_ip))
+                })?;
 
-        network::mark_active(&mut ifaces, &target.ip);
-        let (port, running, new_settings) = {
-            let mut st = self.write_state();
-            st.bind_ip = target.ip.clone();
-            st.interfaces = ifaces;
-            st.settings.preferred_interface = Some(target.name.clone());
-            (st.port, st.server_running, st.settings.clone())
+            network::mark_active(&mut ifaces, &target.ip);
+            let (port, running, new_settings) = {
+                let mut st = self.write_state();
+                st.bind_ip = target.ip.clone();
+                st.interfaces = ifaces;
+                st.settings.preferred_interface = Some(target.name.clone());
+                (st.port, st.server_running, st.settings.clone())
+            };
+
+            if running {
+                self.restart_discovery_locked(target.ip, port, &net_guard);
+            }
+            new_settings
         };
+
         if !self.inner.ephemeral {
             if let Err(err) = self.inner.storage.save_settings(&new_settings) {
                 tracing::warn!("保存网卡偏好设置失败: {}", err);
             }
-        }
-
-        if running {
-            self.restart_discovery(target.ip, port);
         }
 
         let snap = self.snapshot();
@@ -1675,14 +1897,17 @@ impl QDropEngine {
         if !self.inner.ephemeral {
             self.inner.storage.save_settings(&settings)?;
         }
-        let (device_name_changed, running, bind_ip, port) = {
-            let mut st = self.write_state();
-            let changed = st.settings.device_name != settings.device_name;
-            st.settings = settings.clone();
-            (changed, st.server_running, st.bind_ip.clone(), st.port)
-        };
-        if device_name_changed && running {
-            self.restart_discovery(bind_ip, port);
+        {
+            let net_guard = self.lock_network_control();
+            let (device_name_changed, running, bind_ip, port) = {
+                let mut st = self.write_state();
+                let changed = st.settings.device_name != settings.device_name;
+                st.settings = settings.clone();
+                (changed, st.server_running, st.bind_ip.clone(), st.port)
+            };
+            if device_name_changed && running {
+                self.restart_discovery_locked(bind_ip, port, &net_guard);
+            }
         }
         self.emit_state_changed();
         Ok(settings)
@@ -1817,6 +2042,255 @@ impl QDropEngine {
             .ok()
             .map(|d| d.list_peers())
             .unwrap_or_default()
+    }
+
+    /// 手动注册/更新已知局域网节点（供测试或直连 IP 场景使用）。
+    pub fn upsert_peer(&self, peer: PeerDevice) {
+        if let Ok(d) = self.inner.discovery.read() {
+            d.upsert_peer(peer);
+        }
+    }
+
+    /// 主动刷新局域网在线电脑节点：若服务正在运行则重启 mDNS 发现重新探测，并返回最新节点列表（保留既有缓存）。
+    pub fn refresh_peers(&self) -> Vec<PeerDevice> {
+        {
+            let net_guard = self.lock_network_control();
+            let (running, bind_ip, port) = {
+                let st = self.read_state();
+                (st.server_running, st.bind_ip.clone(), st.port)
+            };
+            if running {
+                self.restart_discovery_locked(bind_ip, port, &net_guard);
+            }
+        }
+        let peers = self.list_peers();
+        self.emit_state_changed();
+        peers
+    }
+
+    /// 广播来自另一台局域网电脑的「星轨光波」（`target_client_id == Some("host")`）。
+    pub fn emit_incoming_peer_pulse(&self, payload: PulseWavePayload) {
+        self.broadcast_ws(WsServerEvent::PulseWave(payload));
+    }
+
+    /// 直接向同局域网对端桌面端发送纯文本/链接（不污染本端房间，记录 `PeerSend` 历史）。
+    pub async fn send_text_to_peer(
+        &self,
+        peer_id: &str,
+        content: String,
+        title: Option<String>,
+    ) -> Result<TransferProgressEvent, QDropError> {
+        if content.trim().is_empty() {
+            return Err(QDropError::BadRequest("文本内容不能为空".to_string()));
+        }
+        let peer = self
+            .inner
+            .discovery
+            .read()
+            .ok()
+            .and_then(|d| d.get_peer(peer_id))
+            .ok_or_else(|| QDropError::NotFound(format!("未找到局域网节点: {}", peer_id)))?;
+
+        let dev_name = self.settings().device_name;
+        let sender_peer_id = self.inner.room_id.clone();
+        let kind = if looks_like_url(&content) {
+            ItemKind::Link
+        } else {
+            ItemKind::Text
+        };
+        let preview: String = content.chars().take(160).collect();
+        let eng = self.clone();
+
+        let ev = discovery::send_text_to_peer(
+            &peer,
+            content,
+            title,
+            &sender_peer_id,
+            &dev_name,
+            Arc::new(move |prog| {
+                eng.broadcast_progress(prog);
+            }),
+        )
+        .await?;
+
+        if let Err(err) = self.inner.storage.insert_history(&HistoryRecord {
+            id: format!("hist_{}", generate_short_id()),
+            item_id: None,
+            kind,
+            direction: TransferDirection::PeerSend,
+            title: ev.file_name.clone(),
+            file_name: None,
+            local_path: None,
+            text_preview: Some(preview),
+            size_bytes: ev.total_bytes,
+            duration_ms: 0,
+            avg_speed_bytes_per_sec: ev.speed_bytes_per_sec,
+            peer_device: peer.name.clone(),
+            sha256: None,
+            status: ev.status,
+            error: ev.error.clone(),
+            created_at: now_millis(),
+        }) {
+            tracing::warn!("写入局域网直发文本历史失败: {}", err);
+        }
+
+        Ok(ev)
+    }
+
+    /// 收集本地文件并直接流式推送给同局域网对端桌面端（不污染本端房间，记录 `PeerSend` 历史）。
+    pub async fn send_files_to_peer(
+        &self,
+        peer_id: &str,
+        paths: Vec<PathBuf>,
+    ) -> Result<Vec<TransferProgressEvent>, QDropError> {
+        let peer = self
+            .inner
+            .discovery
+            .read()
+            .ok()
+            .and_then(|d| d.get_peer(peer_id))
+            .ok_or_else(|| QDropError::NotFound(format!("未找到局域网节点: {}", peer_id)))?;
+
+        let (files, meta_lookup, truncated) = tokio::task::spawn_blocking(move || {
+            let mut collected: Vec<PathBuf> = Vec::new();
+            let mut truncated = false;
+            let mut visited_dirs = 0usize;
+            for path in paths {
+                if collect_files_from_path_inner(
+                    &path,
+                    &mut collected,
+                    MAX_FOLDER_FILES,
+                    &mut visited_dirs,
+                    MAX_VISITED_DIRS,
+                ) {
+                    truncated = true;
+                    break;
+                }
+            }
+
+            let mut used_names: HashSet<String> = HashSet::new();
+            let mut files: Vec<(PathBuf, String, String, u64)> =
+                Vec::with_capacity(collected.len());
+            let mut meta_lookup: HashMap<String, (PathBuf, ItemKind)> = HashMap::new();
+            for path in collected {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let raw_name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".to_string());
+                let file_name = dedupe_name(&sanitize_file_name(&raw_name), &mut used_names);
+                let mime = detect_mime(&file_name, None);
+                let kind = classify_item_kind(&file_name, &mime);
+                meta_lookup.insert(file_name.clone(), (path.clone(), kind));
+                files.push((path, file_name, mime, meta.len()));
+            }
+
+            (files, meta_lookup, truncated)
+        })
+        .await
+        .map_err(|e| QDropError::Internal(format!("准备待直传文件失败: {}", e)))?;
+
+        if truncated {
+            self.emit_toast(
+                ToastLevel::Warning,
+                "目录文件过多已截断",
+                Some(format!(
+                    "单次最多直传 {} 个文件（最多扫描 {} 个目录），其余已跳过",
+                    MAX_FOLDER_FILES, MAX_VISITED_DIRS
+                )),
+            );
+        }
+
+        if files.is_empty() {
+            return Err(QDropError::BadRequest("没有找到可发送的本地文件".to_string()));
+        }
+
+        let dev_name = self.settings().device_name;
+        let sender_peer_id = self.inner.room_id.clone();
+        let eng = self.clone();
+        let events = discovery::send_files_to_peer(
+            &peer,
+            files,
+            &sender_peer_id,
+            &dev_name,
+            Arc::new(move |ev| {
+                eng.broadcast_progress(ev);
+            }),
+        )
+        .await?;
+
+        let now = now_millis();
+        for ev in &events {
+            let (local_path, kind) = meta_lookup
+                .get(&ev.file_name)
+                .map(|(p, k)| (Some(p.to_string_lossy().to_string()), *k))
+                .unwrap_or((None, ItemKind::File));
+            if let Err(err) = self.inner.storage.insert_history(&HistoryRecord {
+                id: format!("hist_{}", generate_short_id()),
+                item_id: None,
+                kind,
+                direction: TransferDirection::PeerSend,
+                title: ev.file_name.clone(),
+                file_name: Some(ev.file_name.clone()),
+                local_path,
+                text_preview: None,
+                size_bytes: ev.total_bytes,
+                duration_ms: 0,
+                avg_speed_bytes_per_sec: ev.speed_bytes_per_sec,
+                peer_device: peer.name.clone(),
+                sha256: None,
+                status: ev.status,
+                error: ev.error.clone(),
+                created_at: now,
+            }) {
+                tracing::warn!("写入局域网直传文件历史失败: {}", err);
+            }
+        }
+
+        Ok(events)
+    }
+
+    /// 向同局域网对端桌面端发送跨电脑「星轨光波」（可选附带本房间条目标题）。
+    pub async fn send_pulse_to_peer(
+        &self,
+        peer_id: &str,
+        item_id: Option<String>,
+    ) -> Result<PulseWavePayload, QDropError> {
+        let peer = self
+            .inner
+            .discovery
+            .read()
+            .ok()
+            .and_then(|d| d.get_peer(peer_id))
+            .ok_or_else(|| QDropError::NotFound(format!("未找到局域网节点: {}", peer_id)))?;
+
+        let normalized_item_id = item_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (dev_name, item_title) = {
+            let st = self.read_state();
+            let title = normalized_item_id.as_deref().and_then(|id| {
+                st.items
+                    .iter()
+                    .find(|it| it.id == id)
+                    .map(|it| it.title.clone())
+            });
+            (st.settings.device_name.clone(), title)
+        };
+
+        discovery::send_pulse_to_peer(
+            &peer,
+            &self.inner.room_id,
+            &dev_name,
+            normalized_item_id,
+            item_title,
+        )
+        .await
     }
 
     pub async fn send_to_peer(
@@ -2102,8 +2576,14 @@ impl Drop for TempPartGuard {
     }
 }
 
-/// 安全递归遍历路径收集普通文件（跳过符号链接与噪音目录，返回是否触发数量上限截断）。
-fn collect_files_from_path(path: &Path, out: &mut Vec<PathBuf>, limit: usize) -> bool {
+/// 安全递归遍历路径收集普通文件（跳过符号链接与噪音目录，限制文件数与扫描目录数，返回是否触发截断）。
+fn collect_files_from_path_inner(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    limit: usize,
+    visited_dirs: &mut usize,
+    max_dirs: usize,
+) -> bool {
     if out.len() >= limit {
         return true;
     }
@@ -2129,15 +2609,64 @@ fn collect_files_from_path(path: &Path, out: &mut Vec<PathBuf>, limit: usize) ->
             return false;
         }
     }
+    if *visited_dirs >= max_dirs {
+        return true;
+    }
+    *visited_dirs += 1;
     let Ok(read_dir) = std::fs::read_dir(path) else {
         return false;
     };
     let mut children: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
     children.sort();
     for child in children {
-        if collect_files_from_path(&child, out, limit) {
+        if collect_files_from_path_inner(&child, out, limit, visited_dirs, max_dirs) {
             return true;
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_peer_pulse_rate_limiter_hard_cap_and_eviction() {
+        let mut limiter = PeerPulseRateLimiter::default();
+        for idx in 0..(MAX_TRACKED_IPS + 256) {
+            let ip = format!("10.0.{}.{}", idx / 256, idx % 256);
+            assert!(limiter.check_and_record(&ip).is_ok());
+            assert!(
+                limiter.hits.len() <= MAX_TRACKED_IPS,
+                "PeerPulseRateLimiter 容量必须严格 <= {}",
+                MAX_TRACKED_IPS
+            );
+        }
+        assert_eq!(limiter.hits.len(), MAX_TRACKED_IPS);
+        // 最早的 IP 应已被淘汰，最新的 IP 仍保留
+        assert!(!limiter.hits.contains_key("10.0.0.0"));
+        let newest = format!(
+            "10.0.{}.{}",
+            (MAX_TRACKED_IPS + 255) / 256,
+            (MAX_TRACKED_IPS + 255) % 256
+        );
+        assert!(limiter.hits.contains_key(&newest));
+    }
+
+    #[test]
+    fn test_collect_files_from_path_respects_max_visited_dirs() {
+        let tmp = tempfile::tempdir().expect("创建临时目录失败");
+        for i in 0..10 {
+            let sub = tmp.path().join(format!("d{}", i));
+            std::fs::create_dir_all(&sub).expect("创建子目录失败");
+            std::fs::write(sub.join("f.txt"), b"ok").expect("写入测试文件失败");
+        }
+        let mut out = Vec::new();
+        let mut visited_dirs = 0usize;
+        // 根目录算 1 个 + 最多 2 个子目录 = 最多收集 2 个文件并触发截断
+        let truncated = collect_files_from_path_inner(tmp.path(), &mut out, 100, &mut visited_dirs, 3);
+        assert!(truncated, "超过目录上限应返回截断标志");
+        assert_eq!(visited_dirs, 3);
+        assert_eq!(out.len(), 2);
+    }
 }

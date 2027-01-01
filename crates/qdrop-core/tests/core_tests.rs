@@ -3047,3 +3047,395 @@ async fn test_ws_reconnect_conn_id_and_device_name_limit() {
         "新连接断开后应正常清理设备"
     );
 }
+
+#[test]
+fn test_network_macos_and_virtual_bridge_rules() {
+    for name in ["awdl0", "llw0", "anpi0", "bridge0"] {
+        let info = network::classify_interface(name, Ipv4Addr::new(192, 168, 2, 10), false, None)
+            .expect("虚拟接口仍应按分类返回（低优先级）");
+        assert!(info.is_virtual, "{} 应归类为 Virtual", name);
+        assert!(!info.is_hotspot, "{} 不应归类为 Hotspot", name);
+    }
+
+    let hotspot = network::classify_interface(
+        "bridge100",
+        Ipv4Addr::new(192, 168, 2, 1),
+        false,
+        None,
+    )
+    .expect("bridge100 应保留为 Hotspot");
+    assert!(hotspot.is_hotspot, "bridge100 应归类为 Hotspot");
+    assert!(!hotspot.is_virtual, "bridge100 不应归类为 Virtual");
+    assert!(hotspot.display_name.contains("移动热点"));
+
+    // 模拟 MacBook（en0=Wi-Fi，无 en1 硬件端口映射）与 Mac Studio/mini（en0=Ethernet，en1=Wi-Fi）拓扑，
+    // 跨平台确定性验证，绝不依赖测试机真实硬件端口编号。
+    let macbook_ports = network::parse_macos_hardware_ports(
+        "Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: aa:bb:cc:dd:ee:01\n\n\
+         Hardware Port: Thunderbolt Bridge\nDevice: bridge0\n",
+    );
+    let mb_en0 = network::classify_interface_with_macos_ports(
+        "en0",
+        Ipv4Addr::new(192, 168, 1, 50),
+        false,
+        None,
+        Some(&macbook_ports),
+    )
+    .expect("MacBook en0 应保留");
+    assert!(mb_en0.display_name.contains("Wi-Fi"));
+    let mb_en1 = network::classify_interface_with_macos_ports(
+        "en1",
+        Ipv4Addr::new(192, 168, 1, 51),
+        false,
+        None,
+        Some(&macbook_ports),
+    )
+    .expect("未映射 en1 应保守归类为其他网卡");
+    assert!(mb_en1.display_name.contains("其他网卡"));
+
+    let studio_ports = network::parse_macos_hardware_ports(
+        "Hardware Port: Ethernet\nDevice: en0\nEthernet Address: aa:bb:cc:dd:ee:02\n\n\
+         Hardware Port: Wi-Fi\nDevice: en1\nEthernet Address: aa:bb:cc:dd:ee:03\n",
+    );
+    let st_en0 = network::classify_interface_with_macos_ports(
+        "en0",
+        Ipv4Addr::new(192, 168, 1, 60),
+        false,
+        None,
+        Some(&studio_ports),
+    )
+    .expect("Mac Studio en0 应保留");
+    assert!(st_en0.display_name.contains("以太网"));
+    let st_en1 = network::classify_interface_with_macos_ports(
+        "en1",
+        Ipv4Addr::new(192, 168, 1, 61),
+        false,
+        None,
+        Some(&studio_ports),
+    )
+    .expect("Mac Studio en1 应保留");
+    assert!(st_en1.display_name.contains("Wi-Fi"));
+    assert!(st_en1.score > st_en0.score);
+
+    // 非 macOS 通用分支下 en0 保持以太网兜底
+    let generic_en0 = network::classify_interface_with_macos_ports(
+        "en0",
+        Ipv4Addr::new(192, 168, 1, 52),
+        false,
+        None,
+        None,
+    )
+    .expect("通用 en0 应保留");
+    assert!(generic_en0.display_name.contains("以太网"));
+}
+
+#[tokio::test]
+async fn test_peer_pulse_endpoint_security_and_rate_limit() {
+    use qdrop_core::types::WsServerEvent;
+    use qdrop_core::CoreEvent;
+
+    let (engine, base, _tmp) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // 1. 缺少 X-QDrop-Peer-Id 返回 400
+    let r_no_hdr = client
+        .post(format!("{}/api/peer/pulse", base))
+        .json(&serde_json::json!({ "senderName": "PeerPC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_hdr.status(), 400);
+    assert!(r_no_hdr.text().await.unwrap().contains("PEER_ID_REQUIRED"));
+
+    // 2. 只读模式返回 403 FORBIDDEN_READ_ONLY
+    let mut ro_sec = engine.security_config();
+    ro_sec.access_mode = AccessMode::ReadOnly;
+    engine.update_security(ro_sec);
+    let r_ro = client
+        .post(format!("{}/api/peer/pulse", base))
+        .header("X-QDrop-Peer-Id", "peer_b")
+        .json(&serde_json::json!({ "senderName": "PeerPC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ro.status(), 403);
+    assert!(r_ro.text().await.unwrap().contains("FORBIDDEN_READ_ONLY"));
+
+    // 3. 开启 PIN 保护返回 403 PIN_REQUIRED
+    let mut pin_sec = engine.security_config();
+    pin_sec.access_mode = AccessMode::ReadWrite;
+    pin_sec.require_pin = true;
+    pin_sec.pin = Some("1234".to_string());
+    engine.update_security(pin_sec);
+    let r_pin = client
+        .post(format!("{}/api/peer/pulse", base))
+        .header("X-QDrop-Peer-Id", "peer_b")
+        .json(&serde_json::json!({ "senderName": "PeerPC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pin.status(), 403);
+    assert!(r_pin.text().await.unwrap().contains("PIN_REQUIRED"));
+
+    // 恢复可写无 PIN，验证正常接收、字段裁剪及广播 target_client_id == Some("host")
+    let mut ok_sec = engine.security_config();
+    ok_sec.access_mode = AccessMode::ReadWrite;
+    ok_sec.require_pin = false;
+    ok_sec.pin = None;
+    engine.update_security(ok_sec);
+
+    let mut ws_rx = engine.subscribe_ws();
+    let mut core_rx = engine.subscribe_events();
+    let long_sender = "电".repeat(100);
+    let long_title = "标".repeat(200);
+
+    let r_ok = client
+        .post(format!("{}/api/peer/pulse", base))
+        .header("X-QDrop-Peer-Id", "peer_b")
+        .json(&serde_json::json!({
+            "senderName": long_sender,
+            "itemId": "it_demo",
+            "itemTitle": long_title,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let pulse: qdrop_core::types::PulseWavePayload = r_ok.json().await.unwrap();
+    assert_eq!(pulse.target_client_id.as_deref(), Some("host"));
+    assert_eq!(pulse.sender_name.chars().count(), 64);
+    assert_eq!(pulse.item_title.as_deref().unwrap().chars().count(), 120);
+    assert_eq!(pulse.item_id.as_deref(), Some("it_demo"));
+
+    let mut saw_ws = false;
+    for _ in 0..8 {
+        if let Ok(WsServerEvent::PulseWave(p)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), ws_rx.recv())
+                .await
+                .unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        {
+            assert_eq!(p.target_client_id.as_deref(), Some("host"));
+            saw_ws = true;
+            break;
+        }
+    }
+    assert!(saw_ws, "WS 订阅端应收到 target_client_id == host 的光波事件");
+
+    let mut saw_core = false;
+    for _ in 0..8 {
+        if let Ok(CoreEvent::WsEvent(WsServerEvent::PulseWave(p))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), core_rx.recv())
+                .await
+                .unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        {
+            assert_eq!(p.target_client_id.as_deref(), Some("host"));
+            saw_core = true;
+            break;
+        }
+    }
+    assert!(saw_core, "CoreEvent 订阅端（桌面端）应收到对端光波事件");
+
+    // 4. 高频限流：10 秒内最多 12 次（上面已用 1 次，再发 11 次应全部 200，第 13 次应 429 RATE_LIMITED）
+    for idx in 0..11 {
+        let r = client
+            .post(format!("{}/api/peer/pulse", base))
+            .header("X-QDrop-Peer-Id", "peer_b")
+            .json(&serde_json::json!({ "senderName": format!("P{}", idx) }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "第 {} 次限流窗口内请求应成功", idx + 2);
+    }
+
+    let r_limited = client
+        .post(format!("{}/api/peer/pulse", base))
+        .header("X-QDrop-Peer-Id", "peer_b")
+        .json(&serde_json::json!({ "senderName": "TooFast" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_limited.status(), 429);
+    assert!(r_limited.headers().get("retry-after").is_some());
+    assert!(r_limited.text().await.unwrap().contains("RATE_LIMITED"));
+}
+
+#[tokio::test]
+async fn test_dual_engine_peer_direct_send_and_pulse() {
+    use qdrop_core::types::{DevicePlatform, PeerDevice, WsServerEvent};
+
+    let (engine_a, _base_a, tmp_a) = spawn_test_server().await;
+    let (engine_b, base_b, _tmp_b) = spawn_test_server().await;
+    let port_b: u16 = base_b.rsplit(':').next().unwrap().parse().unwrap();
+
+    let peer_b = PeerDevice {
+        id: engine_b.room_id().to_string(),
+        name: "Desktop-B".to_string(),
+        platform: DevicePlatform::Windows,
+        ip: "127.0.0.1".to_string(),
+        port: port_b,
+        base_url: base_b.clone(),
+        version: qdrop_core::CORE_VERSION.to_string(),
+        last_seen_at: sanitize::now_millis(),
+        accepts_direct_drop: true,
+    };
+    engine_a.upsert_peer(peer_b.clone());
+
+    // 1. 直发文本：B 房间收到，A 房间不污染，A 历史记录写入 PeerSend
+    let text_ev = engine_a
+        .send_text_to_peer(
+            &peer_b.id,
+            "跨电脑零配对直发消息".to_string(),
+            Some("问候".to_string()),
+        )
+        .await
+        .expect("直发文本应成功");
+    assert_eq!(text_ev.status, TransferStatus::Completed);
+    assert_eq!(text_ev.direction, TransferDirection::PeerSend);
+    assert!(
+        engine_a.list_items().is_empty(),
+        "直发文本不得污染发送端房间"
+    );
+    let b_items = engine_b.list_items();
+    assert_eq!(b_items.len(), 1);
+    assert_eq!(
+        b_items[0].text_content.as_deref(),
+        Some("跨电脑零配对直发消息")
+    );
+    assert_eq!(b_items[0].title, "问候");
+
+    // 2. 直传文件：B 房间收到内容一致的文件，A 房间仍为空，A 历史记录有 PeerSend
+    let src_file = tmp_a.path().join("direct_hello.txt");
+    let file_bytes = b"dual-engine-direct-file-payload".to_vec();
+    std::fs::write(&src_file, &file_bytes).unwrap();
+
+    let file_evs = engine_a
+        .send_files_to_peer(&peer_b.id, vec![src_file])
+        .await
+        .expect("直传文件应成功");
+    assert_eq!(file_evs.len(), 1);
+    assert_eq!(file_evs[0].status, TransferStatus::Completed);
+    assert_eq!(file_evs[0].direction, TransferDirection::PeerSend);
+    assert!(
+        engine_a.list_items().is_empty(),
+        "直传文件不得污染发送端房间"
+    );
+    let b_items_after = engine_b.list_items();
+    assert_eq!(b_items_after.len(), 2);
+    let recv_file_item = b_items_after
+        .iter()
+        .find(|i| i.title == "direct_hello.txt")
+        .expect("B 房间应收到直传文件");
+    let recv_path = engine_b
+        .get_item_file_path(&recv_file_item.id)
+        .expect("接收文件应落盘");
+    assert_eq!(std::fs::read(&recv_path).unwrap(), file_bytes);
+
+    let hist = engine_a.get_history(HistoryQuery::default()).unwrap();
+    let peer_send_count = hist
+        .iter()
+        .filter(|h| h.direction == TransferDirection::PeerSend)
+        .count();
+    assert_eq!(peer_send_count, 2, "发送端历史应记录 2 条 PeerSend 记录");
+
+    // 3. 跨电脑光波：携带 A 房间内条目标题
+    let shared_item = engine_a
+        .add_text_item(
+            AddTextRequest {
+                content: "room-note".to_string(),
+                mime_type: None,
+                device_name: None,
+                title: Some("星轨测试条目".to_string()),
+                ttl_secs: None,
+            },
+            true,
+            "host".to_string(),
+        )
+        .unwrap();
+    let mut b_ws_rx = engine_b.subscribe_ws();
+    let pulse_res = engine_a
+        .send_pulse_to_peer(&peer_b.id, Some(shared_item.id))
+        .await
+        .expect("跨电脑光波发送应成功");
+    assert_eq!(pulse_res.target_client_id.as_deref(), Some("host"));
+    assert_eq!(pulse_res.item_title.as_deref(), Some("星轨测试条目"));
+
+    let mut saw_pulse_on_b = false;
+    for _ in 0..8 {
+        if let Ok(WsServerEvent::PulseWave(p)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), b_ws_rx.recv())
+                .await
+                .unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        {
+            assert_eq!(p.target_client_id.as_deref(), Some("host"));
+            assert_eq!(p.item_title.as_deref(), Some("星轨测试条目"));
+            saw_pulse_on_b = true;
+            break;
+        }
+    }
+    assert!(saw_pulse_on_b, "B 端应收到来自 A 端的跨电脑星轨光波");
+}
+
+#[test]
+fn test_refresh_network_returns_valid_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = QDropEngine::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let snap_passive = engine.refresh_network(false);
+    assert!(!snap_passive.bind_ip.is_empty());
+    assert!(snap_passive.server_url.starts_with("http://"));
+
+    let snap_forced = engine.refresh_network(true);
+    assert!(!snap_forced.bind_ip.is_empty());
+    assert!(snap_forced.port > 0);
+    assert!(!engine.refresh_network_if_changed() || !snap_forced.bind_ip.is_empty());
+}
+
+#[tokio::test]
+async fn test_restart_discovery_preserves_discovered_peers() {
+    use qdrop_core::types::{DevicePlatform, PeerDevice};
+
+    let (engine_a, _base_a, _tmp_a) = spawn_test_server().await;
+    let (engine_b, base_b, _tmp_b) = spawn_test_server().await;
+    let port_b: u16 = base_b.rsplit(':').next().unwrap().parse().unwrap();
+
+    let peer = PeerDevice {
+        id: "peer_persist_cache".to_string(),
+        name: "CachedDesktop".to_string(),
+        platform: DevicePlatform::Macos,
+        ip: "127.0.0.1".to_string(),
+        port: port_b,
+        base_url: base_b.clone(),
+        version: qdrop_core::CORE_VERSION.to_string(),
+        last_seen_at: sanitize::now_millis(),
+        accepts_direct_drop: true,
+    };
+
+    // 启动真实服务使 server_running == true，从而让 refresh_peers / refresh_network(true) 真实走 restart_discovery_locked
+    let _ = engine_a.start_server().await.expect("启动服务失败");
+    engine_a.upsert_peer(peer.clone());
+
+    let peers_after_refresh = engine_a.refresh_peers();
+    assert!(
+        peers_after_refresh.iter().any(|p| p.id == peer.id),
+        "refresh_peers 重启 mDNS 后必须保留已发现节点缓存"
+    );
+
+    let snap_after_forced_net = engine_a.refresh_network(true);
+    assert!(
+        snap_after_forced_net.peers.iter().any(|p| p.id == peer.id),
+        "refresh_network(true) 重启 mDNS 后必须保留已发现节点缓存"
+    );
+
+    // 紧随重启后直接发消息应仍能通过 get_peer 找到节点并成功投送
+    let ev = engine_a
+        .send_text_to_peer(&peer.id, "重启后仍可直传".to_string(), None)
+        .await
+        .expect("重启 mDNS 后紧随直传不应报未找到节点");
+    assert_eq!(ev.status, TransferStatus::Completed);
+    assert!(engine_b
+        .list_items()
+        .iter()
+        .any(|it| it.text_content.as_deref() == Some("重启后仍可直传")));
+
+    engine_a.shutdown();
+}

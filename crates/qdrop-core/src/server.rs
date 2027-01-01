@@ -42,8 +42,8 @@ use crate::streaming_zip::{stream_zip_to_writer, ZipSourceEntry};
 use crate::types::{
     AccessMode, AddTextRequest, ApiErrorBody, CollabUpdateRequest, DevicePlatform, HealthResponse,
     HistoryQuery, HistoryRecord, ItemKind, PinAuthRequest, PinAuthResponse, PingPongPayload,
-    SendToPeerRequest, SessionInfo, ToastLevel, TransferDirection, TransferProgressEvent,
-    TransferStatus, WsClientEvent, WsServerEvent,
+    PulseWavePayload, SendToPeerRequest, SessionInfo, ToastLevel, TransferDirection,
+    TransferProgressEvent, TransferStatus, WsClientEvent, WsServerEvent,
 };
 use crate::{WebAssets, CORE_VERSION};
 
@@ -134,6 +134,7 @@ pub fn build_router(engine: QDropEngine) -> Router {
             "/api/peer/drop",
             post(api_peer_drop).layer(DefaultBodyLimit::disable()),
         )
+        .route("/api/peer/pulse", post(api_peer_pulse))
         // 静态 PWA 资源回落
         .fallback(static_fallback)
         .layer(CompressionLayer::new());
@@ -2289,6 +2290,155 @@ async fn api_send_to_peer(
     }
 }
 
+/// 校验对等节点直连安全边界（`/api/peer/drop` 与 `/api/peer/pulse` 共用）：
+/// - 仅允许回环或局域网私有 IP
+/// - 禁止只读模式
+/// - 禁止在开启 PIN 保护时免密触发
+/// - 必须携带非空 `X-QDrop-Peer-Id` 请求头
+fn check_peer_boundary(
+    engine: &QDropEngine,
+    addr: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> Result<(SocketAddr, String), Response> {
+    let Some(sock_addr) = addr else {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN_PEER_IP",
+            "无法确认对端来源地址",
+        ));
+    };
+    if !is_lan_or_loopback_ip(sock_addr.ip()) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN_PEER_IP",
+            "仅允许局域网或本机节点直传",
+        ));
+    }
+
+    let sec = engine.security_config();
+    if sec.access_mode == AccessMode::ReadOnly {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN_READ_ONLY",
+            "当前房间为只读模式",
+        ));
+    }
+    if sec.require_pin {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "PIN_REQUIRED",
+            "目标设备已启用 PIN 保护，暂不接受免密雷达直传",
+        ));
+    }
+
+    let Some(peer_id) = headers
+        .get("x-qdrop-peer-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "PEER_ID_REQUIRED",
+            "缺少 X-QDrop-Peer-Id 请求头",
+        ));
+    };
+
+    Ok((sock_addr, peer_id.to_string()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerPulseBody {
+    sender_name: Option<String>,
+    item_id: Option<String>,
+    item_title: Option<String>,
+}
+
+/// 受控局域网对等节点「星轨光波」接收端点 `POST /api/peer/pulse`：
+/// - 复用 `/api/peer/drop` 相同安全边界（LAN/loopback、非只读、非 PIN、非空 `X-QDrop-Peer-Id`）
+/// - 按来源 IP 限流（10 秒最多 12 次，超限返回 429 `RATE_LIMITED`）
+/// - 定向广播 `target_client_id: Some("host")`，仅接收方桌面端响应，手机 H5 自动忽略
+async fn api_peer_pulse(
+    State(engine): State<QDropEngine>,
+    MaybeConnectInfo(addr): MaybeConnectInfo,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let (sock_addr, _peer_id) = match check_peer_boundary(&engine, addr, &headers) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let ip_key = sock_addr.ip().to_string();
+    if let Err(retry_after) = engine.check_peer_pulse_rate_limit(&ip_key) {
+        let mut resp = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            format!("光波提醒发送过于频繁，请 {} 秒后再试", retry_after),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+        return resp;
+    }
+
+    let body_bytes = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                format!("读取光波请求体失败: {}", err),
+            );
+        }
+    };
+    let parsed: PeerPulseBody = if body_bytes.is_empty() {
+        PeerPulseBody::default()
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(b) => b,
+            Err(err) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                    format!("解析光波请求 JSON 失败: {}", err),
+                );
+            }
+        }
+    };
+
+    let sender_name: String = parsed
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+        .unwrap_or_else(|| format!("局域网节点 ({})", sock_addr.ip()));
+    let item_id: Option<String> = parsed
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect());
+    let item_title: Option<String> = parsed
+        .item_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect());
+
+    let payload = PulseWavePayload {
+        target_client_id: Some("host".to_string()),
+        sender_name,
+        item_id,
+        item_title,
+        sent_at: now_millis(),
+    };
+    engine.emit_incoming_peer_pulse(payload.clone());
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
 /// 受控局域网对等节点直传端点 `POST /api/peer/drop`：
 /// - 校验来源为回环或局域网私有 IP
 /// - 校验当前房间非只读模式
@@ -2300,51 +2450,9 @@ async fn api_peer_drop(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    let Some(sock_addr) = addr else {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "FORBIDDEN_PEER_IP",
-            "无法确认对端来源地址",
-        );
-    };
-    if !is_lan_or_loopback_ip(sock_addr.ip()) {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "FORBIDDEN_PEER_IP",
-            "仅允许局域网或本机节点直传",
-        );
-    }
-
-    let sec = engine.security_config();
-    if sec.access_mode == AccessMode::ReadOnly {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "FORBIDDEN_READ_ONLY",
-            "当前房间为只读模式",
-        );
-    }
-    if sec.require_pin {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "PIN_REQUIRED",
-            "目标设备已启用 PIN 保护，暂不接受免密雷达直传",
-        );
-    }
-
-    let peer_id = match headers
-        .get("x-qdrop-peer-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(pid) => pid.to_string(),
-        None => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "PEER_ID_REQUIRED",
-                "缺少 X-QDrop-Peer-Id 请求头",
-            );
-        }
+    let (sock_addr, peer_id) = match check_peer_boundary(&engine, addr, &headers) {
+        Ok(res) => res,
+        Err(resp) => return resp,
     };
 
     let content_type = headers
