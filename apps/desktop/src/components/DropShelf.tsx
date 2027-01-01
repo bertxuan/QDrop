@@ -1648,7 +1648,10 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             {/* 主体可点击区：左侧缩略图/图标 + 中部标题 */}
             <button
               type="button"
-              onClick={() => void handleIslandPrimaryClick()}
+              onClick={(e) => {
+                if (e.button !== 0 || e.ctrlKey) return;
+                void handleIslandPrimaryClick();
+              }}
               className="group flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-full py-1 pl-0.5 pr-1 text-left transition-transform duration-150 hover:scale-[1.01] active:scale-[0.985]"
               title={islandPrimaryTitle}
               aria-label={`${islandPayload.actionLabel}：${islandPayload.subtitle}`}
@@ -1772,6 +1775,7 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                if (e.button !== 0 || e.ctrlKey) return;
                 void applyMode('expanded', false);
               }}
               className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-inset)] active:scale-95"
@@ -1815,7 +1819,8 @@ export function DropShelf({ state, onToast }: DropShelfProps) {
             onPointerUp={(e) => finishEdgeDrag(e.pointerId, e.currentTarget)}
             onPointerCancel={(e) => finishEdgeDrag(e.pointerId, e.currentTarget)}
             onLostPointerCapture={(e) => finishEdgeDrag(e.pointerId)}
-            onClick={() => {
+            onClick={(e) => {
+              if (e.button !== 0 || e.ctrlKey) return;
               if (suppressHandleClickRef.current) {
                 suppressHandleClickRef.current = false;
                 return;

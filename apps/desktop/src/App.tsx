@@ -201,6 +201,64 @@ export function App() {
     document.documentElement.dataset.platform = DESKTOP_PLATFORM;
   }, [isShelf]);
 
+  // 屏蔽浏览器默认右键菜单（打印 / 另存为 HTML / 刷新）与误触页面快捷键
+  useEffect(() => {
+    const inTauri = isTauriEnv();
+
+    const onContextMenu = (e: MouseEvent) => {
+      // 悬浮舱 / 灵动岛窗口全区域禁右键，点击右键完全无反应
+      if (isShelf) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      // 主窗口在 Tauri 原生壳下仅保留可编辑输入框的原生复制/粘贴右键菜单
+      if (!inTauri) return;
+      const targetEl =
+        e.target instanceof HTMLElement
+          ? e.target
+          : e.target instanceof Node
+            ? e.target.parentElement
+            : null;
+      if (targetEl) {
+        const editable = targetEl.closest(
+          'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="button"]):not([type="submit"]), textarea, [contenteditable="true"], [contenteditable=""]',
+        );
+        if (editable) {
+          return;
+        }
+      }
+      e.preventDefault();
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (!isShelf) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!inTauri) return;
+      const key = e.key.toLowerCase();
+      const hasPrimaryMod = e.ctrlKey || e.metaKey;
+      if (
+        e.key === 'F5' ||
+        (hasPrimaryMod && !e.altKey && (key === 'r' || key === 'p' || key === 's'))
+      ) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener('contextmenu', onContextMenu, { capture: true });
+    window.addEventListener('auxclick', onAuxClick, { capture: true });
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu, { capture: true });
+      window.removeEventListener('auxclick', onAuxClick, { capture: true });
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
+    };
+  }, [isShelf]);
+
   // 主题跟随设置与系统偏好
   const effectiveTheme: 'light' | 'dark' = state
     ? state.settings.theme === 'light' || state.settings.theme === 'dark'
