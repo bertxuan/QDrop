@@ -3185,7 +3185,7 @@ checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "qdrop-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "clap",
  "qdrop-core",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "qdrop-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "axum",
  "chrono",
@@ -3230,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "qdrop-desktop"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "arboard",
  "chrono",
