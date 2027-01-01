@@ -2,6 +2,11 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本（SemVer）](https://semver.org/lang/zh-CN/)。
 
+## [1.0.5] - 2027-01-01
+
+### 修复与打磨（Fixed）
+- **禁用悬浮舱与主窗非编辑区浏览器右键菜单**：在 `window` 捕获阶段屏蔽悬浮舱 / 灵动岛窗口（`#/shelf`）全区域右键与中键点击，杜绝弹出浏览器「打印 / 另存为 HTML / 刷新」菜单；主窗口非输入区域同步屏蔽浏览器默认菜单（`<input>` / `<textarea>` / `[contenteditable]` 内保留原生复制粘贴菜单），并拦截 Tauri 窗口 `F5`、`Ctrl/⌘ + R / P / S` 浏览器快捷键与 macOS `Ctrl+Click` 误触展开。
+
 ## [1.0.4] - 2027-01-01
 
 ### 新增与体验升级（Added & Changed）

@@ -47,7 +47,7 @@ export function createMockState(): AppStateSnapshot {
     qrUrl: `${serverUrl}/?t=${token}`,
     bindIp: ip,
     port,
-    version: '1.0.4',
+    version: '1.0.5',
     interfaces: [
       {
         name: 'wlan0',
@@ -254,7 +254,7 @@ export function createMockState(): AppStateSnapshot {
         ip: '192.168.10.31',
         port: 8080,
         baseUrl: 'http://192.168.10.31:8080',
-        version: '1.0.4',
+        version: '1.0.5',
         lastSeenAt: now - 8_000,
         acceptsDirectDrop: true,
       },
@@ -265,7 +265,7 @@ export function createMockState(): AppStateSnapshot {
         ip: '192.168.10.32',
         port: 8080,
         baseUrl: 'http://192.168.10.32:8080',
-        version: '1.0.4',
+        version: '1.0.5',
         lastSeenAt: now - 19_000,
         acceptsDirectDrop: true,
       },

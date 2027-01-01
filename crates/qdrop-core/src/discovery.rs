@@ -213,7 +213,7 @@ impl DiscoveryService {
                                     );
                                     let version = props
                                         .get_property_val_str("version")
-                                        .unwrap_or("1.0.4")
+                                        .unwrap_or("1.0.5")
                                         .to_string();
 
                                     let peer = PeerDevice {
